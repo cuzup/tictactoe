@@ -1,5 +1,7 @@
 package protocol
 
+import "time"
+
 // Version is the protocol version a client sends in "hello". The server
 // rejects any other value with CodeBadVersion.
 const Version = 1
@@ -81,13 +83,16 @@ type Msg struct {
 	GameID   uint64 `json:"game_id,omitempty"`
 	You      string `json:"you,omitempty"`      // "X" or "O"
 	Opponent string `json:"opponent,omitempty"` // opponent's name
-	Board    string `json:"board,omitempty"`    // 9 chars of X, O, .
-	Turn     string `json:"turn,omitempty"`     // "X" or "O"
-	LastMove *int   `json:"last_move,omitempty"`
-	Result   Result `json:"result,omitempty"`
-	Reason   Reason `json:"reason,omitempty"`
-	Code     Code   `json:"code,omitempty"`
-	Text     string `json:"msg,omitempty"` // human-readable error text
+	// TurnTimeoutMs is how long each player has for a move, in
+	// milliseconds, so a client can show a countdown.
+	TurnTimeoutMs int64  `json:"turn_timeout_ms,omitempty"`
+	Board         string `json:"board,omitempty"` // 9 chars of X, O, .
+	Turn          string `json:"turn,omitempty"`  // "X" or "O"
+	LastMove      *int   `json:"last_move,omitempty"`
+	Result        Result `json:"result,omitempty"`
+	Reason        Reason `json:"reason,omitempty"`
+	Code          Code   `json:"code,omitempty"`
+	Text          string `json:"msg,omitempty"` // human-readable error text
 }
 
 // IntPtr returns a pointer to a copy of i. Go doesn't allow &4, so this is
@@ -154,14 +159,21 @@ func NewWaiting() Msg {
 	return Msg{Type: TypeWaiting}
 }
 
-// NewMatchStart tells a player a game has begun, which mark they play and
-// who the opponent is.
+// NewMatchStart tells a player a game has begun, which mark they play,
+// who the opponent is, and how long each move may take.
 //
 // Example:
 //
-//	NewMatchStart(3, "X", "bob") → {"type":"match_start","game_id":3,"you":"X","opponent":"bob"}
-func NewMatchStart(gameID uint64, you, opponent string) Msg {
-	return Msg{Type: TypeMatchStart, GameID: gameID, You: you, Opponent: opponent}
+//	NewMatchStart(3, "X", "bob", 30*time.Second)
+//	→ {"type":"match_start","game_id":3,"you":"X","opponent":"bob","turn_timeout_ms":30000}
+func NewMatchStart(gameID uint64, you, opponent string, turnTimeout time.Duration) Msg {
+	return Msg{
+		Type:          TypeMatchStart,
+		GameID:        gameID,
+		You:           you,
+		Opponent:      opponent,
+		TurnTimeoutMs: turnTimeout.Milliseconds(),
+	}
 }
 
 // NewState sends the current board and whose turn it is. lastMove is nil

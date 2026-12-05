@@ -349,6 +349,9 @@ func pairUp(t *testing.T, addr string) (x, o *testClient) {
 	if msA.GameID == 0 || msA.GameID != msB.GameID {
 		t.Fatalf("game IDs %d and %d, want the same non-zero ID", msA.GameID, msB.GameID)
 	}
+	if msA.TurnTimeoutMs <= 0 || msA.TurnTimeoutMs != msB.TurnTimeoutMs {
+		t.Fatalf("turn_timeout_ms %d and %d, want the same positive value", msA.TurnTimeoutMs, msB.TurnTimeoutMs)
+	}
 	if msA.Opponent != "bob" || msB.Opponent != "ann" {
 		t.Fatalf("opponents %q and %q, want bob and ann", msA.Opponent, msB.Opponent)
 	}

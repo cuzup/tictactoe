@@ -93,8 +93,9 @@ func (ss *session) player(m game.Mark) *Player {
 //	game_over{result, reason, board}
 func (ss *session) run(ctx context.Context) {
 	x, o := ss.players[0], ss.players[1]
-	x.Send(protocol.NewMatchStart(ss.id, "X", o.Name))
-	o.Send(protocol.NewMatchStart(ss.id, "O", x.Name))
+	turn := ss.srv.cfg.TurnTimeout
+	x.Send(protocol.NewMatchStart(ss.id, "X", o.Name, turn))
+	o.Send(protocol.NewMatchStart(ss.id, "O", x.Name, turn))
 	ss.broadcastState(nil)
 
 	ss.timer = time.NewTimer(ss.srv.cfg.TurnTimeout)

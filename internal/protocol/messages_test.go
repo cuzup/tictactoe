@@ -3,6 +3,7 @@ package protocol
 import (
 	"encoding/json"
 	"testing"
+	"time"
 )
 
 // TestCellZeroIsSent checks the reason Cell is a pointer: cell 0 must
@@ -58,8 +59,8 @@ func TestConstructorsJSON(t *testing.T) {
 		{"quit", NewQuit(), `{"type":"quit"}`},
 		{"welcome", NewWelcome(7), `{"type":"welcome","player_id":7}`},
 		{"waiting", NewWaiting(), `{"type":"waiting"}`},
-		{"match_start", NewMatchStart(3, "X", "bob"),
-			`{"type":"match_start","game_id":3,"you":"X","opponent":"bob"}`},
+		{"match_start", NewMatchStart(3, "X", "bob", 30*time.Second),
+			`{"type":"match_start","game_id":3,"you":"X","opponent":"bob","turn_timeout_ms":30000}`},
 		{"state at start", NewState(".........", "X", nil),
 			`{"type":"state","board":".........","turn":"X"}`},
 		{"state after cell 0", NewState("X........", "O", IntPtr(0)),
