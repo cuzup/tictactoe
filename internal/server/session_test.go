@@ -1,8 +1,10 @@
 package server
 
 import (
+	"errors"
 	"testing"
 
+	"github.com/cuzup/tiktactoe/internal/game"
 	"github.com/cuzup/tiktactoe/internal/protocol"
 )
 
@@ -109,4 +111,76 @@ func TestSessionWinOnLastCell(t *testing.T) {
 	play(t, x, o, 0, 1, 2, 3, 4, 5, 7, 6, 8)
 	expectGameOver(t, x, protocol.ResultWin, protocol.ReasonLine, "XOXOXOOXX")
 	expectGameOver(t, o, protocol.ResultLose, protocol.ReasonLine, "XOXOXOOXX")
+}
+
+// TestSessionInvalidMoves sends every kind of bad message mid-game, checks
+// each gets the right error code, and that the game then finishes
+// normally with the turn unchanged.
+//
+// Example:
+//
+//	X:4, then X:0 (not X's turn) → not_your_turn
+//	O:4 (taken) → cell_taken; O:9 → bad_cell; O:{} → bad_message
+func TestSessionInvalidMoves(t *testing.T) {
+	x, o := startGame(t, startServer(t, testConfig()).addr)
+
+	x.send(protocol.NewMove(4))
+	x.expect(protocol.TypeState)
+	o.expect(protocol.TypeState)
+
+	tests := []struct {
+		name string
+		from *testClient
+		msg  protocol.Msg
+		code protocol.Code
+	}{
+		{"X moves out of turn", x, protocol.NewMove(0), protocol.CodeNotYourTurn},
+		{"cell taken", o, protocol.NewMove(4), protocol.CodeCellTaken},
+		{"cell -1", o, protocol.NewMove(-1), protocol.CodeBadCell},
+		{"cell 9", o, protocol.NewMove(9), protocol.CodeBadCell},
+		{"move without cell", o, protocol.Msg{Type: protocol.TypeMove}, protocol.CodeBadMessage},
+		{"unknown type", o, protocol.Msg{Type: "dance"}, protocol.CodeBadMessage},
+		{"hello mid-game", x, protocol.NewHello("again"), protocol.CodeBadMessage},
+		{"requeue mid-game", o, protocol.NewRequeue(), protocol.CodeBadMessage},
+	}
+	for _, tt := range tests {
+		tt.from.send(tt.msg)
+		tt.from.expectError(tt.code)
+	}
+
+	// Still O's turn; finish the game: O:0 X:3 O:8 X:5 → X wins middle row.
+	o.send(protocol.NewMove(0))
+	for _, c := range []*testClient{x, o} {
+		if st := c.expect(protocol.TypeState); st.Turn != "X" || st.Board != "O...X...." {
+			t.Fatalf("%s: state = %+v, want O at 0, X at 4, X to move", c.name, st)
+		}
+	}
+	play(t, x, o, 3, 8, 5)
+	expectGameOver(t, x, protocol.ResultWin, protocol.ReasonLine, "O..XXX..O")
+	expectGameOver(t, o, protocol.ResultLose, protocol.ReasonLine, "O..XXX..O")
+}
+
+// TestMoveErrorCode checks the mapping from game rule errors to protocol
+// codes, including wrapped errors.
+//
+// Example:
+//
+//	game.ErrOccupied → cell_taken
+func TestMoveErrorCode(t *testing.T) {
+	tests := []struct {
+		err  error
+		want protocol.Code
+	}{
+		{game.ErrOccupied, protocol.CodeCellTaken},
+		{game.ErrOutOfRange, protocol.CodeBadCell},
+		{game.ErrNotYourTurn, protocol.CodeNotYourTurn},
+		{game.ErrGameOver, protocol.CodeGameOver},
+		{errors.Join(errors.New("context"), game.ErrOccupied), protocol.CodeCellTaken},
+		{errors.New("something else"), protocol.CodeBadMessage},
+	}
+	for _, tt := range tests {
+		if got := moveErrorCode(tt.err); got != tt.want {
+			t.Errorf("moveErrorCode(%v) = %s, want %s", tt.err, got, tt.want)
+		}
+	}
 }

@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/cuzup/tiktactoe/internal/game"
 	"github.com/cuzup/tiktactoe/internal/protocol"
@@ -63,10 +64,14 @@ func (ss *session) run(ctx context.Context) {
 	ss.broadcastState(nil)
 
 	for !ss.over {
-		cur := ss.player(ss.g.Turn)
+		cur, oth := ss.player(ss.g.Turn), ss.player(ss.g.Turn.Other())
 		select {
 		case m := <-cur.In():
-			ss.fromCurrent(m)
+			ss.fromCurrent(cur, m)
+		case m := <-oth.In():
+			// Read the other player too, so a move out of turn gets an
+			// answer right away instead of sitting in the buffer.
+			ss.fromOther(oth, m)
 		case <-ctx.Done():
 			ss.over = true
 		}
@@ -76,18 +81,27 @@ func (ss *session) run(ctx context.Context) {
 	o.Close(errSessionOver)
 }
 
-// fromCurrent handles a message from the player whose turn it is.
+// fromCurrent handles a message from the player whose turn it is. A bad
+// move gets an error and the same player keeps the turn.
 //
 // Example:
 //
 //	X sends move{cell:4} → board "....X....", both get state{turn:"O", last_move:4}
-func (ss *session) fromCurrent(m protocol.Msg) {
-	if m.Type != protocol.TypeMove || m.Cell == nil {
-		return // handled properly in the next step
+//	X sends move{cell:4} again later → X gets error{cell_taken}, still X's turn
+//	X sends move{}       → X gets error{bad_message}
+func (ss *session) fromCurrent(cur *Player, m protocol.Msg) {
+	if m.Type != protocol.TypeMove {
+		cur.Send(unexpected(m))
+		return
+	}
+	if m.Cell == nil {
+		cur.Send(protocol.NewError(protocol.CodeBadMessage, "move needs a cell (0-8)"))
+		return
 	}
 	cell := *m.Cell
 	if err := ss.g.Move(ss.g.Turn, cell); err != nil {
-		return // handled properly in the next step
+		cur.Send(protocol.NewError(moveErrorCode(err), fmt.Sprintf("cell %d: %v", cell, err)))
+		return
 	}
 
 	switch ss.g.Status {
@@ -99,6 +113,52 @@ func (ss *session) fromCurrent(m protocol.Msg) {
 		ss.finish(game.Empty, protocol.ReasonDraw)
 	default:
 		ss.broadcastState(&cell)
+	}
+}
+
+// fromOther handles a message from the player who is waiting for the
+// opponent to move.
+//
+// Example:
+//
+//	O sends move{cell:0} on X's turn → O gets error{not_your_turn}
+func (ss *session) fromOther(oth *Player, m protocol.Msg) {
+	if m.Type == protocol.TypeMove {
+		oth.Send(protocol.NewError(protocol.CodeNotYourTurn, "wait for your opponent to move"))
+		return
+	}
+	oth.Send(unexpected(m))
+}
+
+// unexpected builds the error for a message that makes no sense during a
+// game (hello, requeue, an unknown type...).
+//
+// Example:
+//
+//	unexpected(Msg{Type: "dance"}) // error{bad_message, `"dance" not allowed during a game`}
+func unexpected(m protocol.Msg) protocol.Msg {
+	return protocol.NewError(protocol.CodeBadMessage, fmt.Sprintf("%q not allowed during a game", m.Type))
+}
+
+// moveErrorCode turns a game rule error into the protocol error code the
+// client sees.
+//
+// Example:
+//
+//	moveErrorCode(game.ErrOccupied)   // cell_taken
+//	moveErrorCode(game.ErrOutOfRange) // bad_cell
+func moveErrorCode(err error) protocol.Code {
+	switch {
+	case errors.Is(err, game.ErrOccupied):
+		return protocol.CodeCellTaken
+	case errors.Is(err, game.ErrOutOfRange):
+		return protocol.CodeBadCell
+	case errors.Is(err, game.ErrNotYourTurn):
+		return protocol.CodeNotYourTurn
+	case errors.Is(err, game.ErrGameOver):
+		return protocol.CodeGameOver
+	default:
+		return protocol.CodeBadMessage
 	}
 }
 
