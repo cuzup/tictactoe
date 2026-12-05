@@ -62,6 +62,7 @@ func (r *pairRecorder) collect(t *testing.T, n int) [][2]uint64 {
 func TestMatchmakerPairsInOrder(t *testing.T) {
 	rec := newPairRecorder()
 	mm := newMatchmaker(rec.start)
+	defer close(mm.stopped) // no Run here: release queued players' hooks at the end
 	ctx := context.Background()
 
 	var clients []*testClient
@@ -75,8 +76,8 @@ func TestMatchmakerPairsInOrder(t *testing.T) {
 	if want := [][2]uint64{{1, 2}, {3, 4}}; !slices.Equal(got, want) {
 		t.Fatalf("pairs = %v, want %v", got, want)
 	}
-	if len(mm.queue) != 1 || mm.queue[0].ID != 5 {
-		t.Fatalf("queue = %v, want only player 5", ids(mm.queue))
+	if got := queuedIDs(mm); !slices.Equal(got, []uint64{5}) {
+		t.Fatalf("queue = %v, want [5]", got)
 	}
 	// Whoever arrived first and had to wait was told so.
 	for _, i := range []int{0, 2, 4} {
@@ -122,15 +123,131 @@ func TestMatchmakerRunAndShutdown(t *testing.T) {
 	}
 }
 
-// ids lists player IDs, for readable failure messages.
+// queuedIDs lists the IDs in the queue, front first. Only safe when Run
+// isn't running (tests that call onJoin directly).
 //
 // Example:
 //
-//	ids([]*Player{p1, p5}) // [1 5]
-func ids(ps []*Player) []uint64 {
-	out := make([]uint64, len(ps))
-	for i, p := range ps {
-		out[i] = p.ID
+//	queuedIDs(mm) // [5]
+func queuedIDs(m *Matchmaker) []uint64 {
+	var out []uint64
+	for e := m.queue.Front(); e != nil; e = e.Next() {
+		out = append(out, e.Value.(*Player).ID)
 	}
 	return out
+}
+
+// waitFor polls cond until it's true, failing the test after testTimeout.
+// Used when the thing to wait for happens on another goroutine and has no
+// channel to wait on.
+//
+// Example:
+//
+//	waitFor(t, func() bool { return mm.Waiting() == 0 })
+func waitFor(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(testTimeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatal("condition not met in time")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// TestMatchmakerRemovesDisconnected checks the eager path: a queued player
+// who hangs up is removed, so the next two players pair with each other.
+//
+// Example:
+//
+//	P1 waits, P1 disconnects → queue []; P2, P3 join → pair (2,3)
+func TestMatchmakerRemovesDisconnected(t *testing.T) {
+	rec := newPairRecorder()
+	mm := newMatchmaker(rec.start)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go mm.Run(ctx)
+
+	p1, c1 := pipePlayer(t, 1)
+	mm.Join(p1)
+	c1.expect(protocol.TypeWaiting)
+
+	c1.close()
+	waitFor(t, func() bool { return mm.Waiting() == 0 })
+
+	p2, _ := pipePlayer(t, 2)
+	p3, _ := pipePlayer(t, 3)
+	mm.Join(p2)
+	mm.Join(p3)
+	if got := rec.collect(t, 1); got[0] != [2]uint64{2, 3} {
+		t.Fatalf("pair = %v, want [2 3]", got[0])
+	}
+}
+
+// TestMatchmakerSkipsDeadOnPop checks the safety net: if a queued player
+// closed but its leave hasn't been handled yet, it's skipped when popped.
+// We simulate "not handled yet" by clearing the hook before closing.
+//
+// Example:
+//
+//	queue [P1 closed, no leave sent]; P2 joins → P1 skipped, P2 waits
+//	P3 joins → pair (2,3)
+func TestMatchmakerSkipsDeadOnPop(t *testing.T) {
+	rec := newPairRecorder()
+	mm := newMatchmaker(rec.start)
+	defer close(mm.stopped) // no Run here: release queued players' hooks at the end
+	ctx := context.Background()
+
+	p1, _ := pipePlayer(t, 1)
+	mm.onJoin(ctx, p1)
+	p1.setOnClose(nil) // pretend the leave is still on its way
+	p1.Close(nil)
+
+	p2, c2 := pipePlayer(t, 2)
+	mm.onJoin(ctx, p2)
+	c2.expect(protocol.TypeWaiting)
+	if got := queuedIDs(mm); !slices.Equal(got, []uint64{2}) {
+		t.Fatalf("queue = %v, want [2]", got)
+	}
+
+	p3, _ := pipePlayer(t, 3)
+	mm.onJoin(ctx, p3)
+	if got := rec.collect(t, 1); got[0] != [2]uint64{2, 3} {
+		t.Fatalf("pair = %v, want [2 3]", got[0])
+	}
+}
+
+// TestMatchmakerIgnoresClosedJoiner checks that a player who is already
+// closed when its join arrives is simply dropped.
+//
+// Example:
+//
+//	P1 closed, then joins → queue []
+func TestMatchmakerIgnoresClosedJoiner(t *testing.T) {
+	mm := newMatchmaker(newPairRecorder().start)
+	defer close(mm.stopped) // no Run here: release queued players' hooks at the end
+	p1, _ := pipePlayer(t, 1)
+	p1.Close(nil)
+	mm.onJoin(context.Background(), p1)
+	if mm.Waiting() != 0 || mm.queue.Len() != 0 {
+		t.Fatalf("queue = %v, want empty", queuedIDs(mm))
+	}
+}
+
+// TestMatchmakerStaleLeave checks that a leave for a player who isn't
+// queued (already paired) changes nothing.
+//
+// Example:
+//
+//	queue [P2]; leave(P1) → queue still [P2]
+func TestMatchmakerStaleLeave(t *testing.T) {
+	mm := newMatchmaker(newPairRecorder().start)
+	defer close(mm.stopped) // no Run here: release queued players' hooks at the end
+	p1, _ := pipePlayer(t, 1)
+	p2, _ := pipePlayer(t, 2)
+	mm.onJoin(context.Background(), p2)
+	mm.onLeave(p1)
+	if got := queuedIDs(mm); !slices.Equal(got, []uint64{2}) {
+		t.Fatalf("queue = %v, want [2]", got)
+	}
 }

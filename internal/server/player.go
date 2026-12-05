@@ -45,6 +45,9 @@ type Player struct {
 	closeOnce sync.Once
 	closeErr  error // why the player was closed; read it only after Done()
 
+	mu      sync.Mutex
+	onClose func(*Player) // guarded by mu; set by the matchmaker while queued
+
 	running atomic.Int32  // loops still running (2 → 0)
 	exited  chan struct{} // closed when both loops have returned
 	onExit  func()        // optional; runs once after both loops return
@@ -166,16 +169,61 @@ func (p *Player) Send(m protocol.Msg) bool {
 // read deadline to now) and lets writeLoop send whatever is still queued,
 // like a final game_over, before writeLoop closes the socket.
 //
+// The first call also runs the onClose hook, if one is set. The hook runs
+// after the Once has finished, so if it blocks, other Close calls still
+// return straight away instead of waiting on it.
+//
 // Example:
 //
 //	p.Send(protocol.NewError(code, "bye"))
 //	p.Close(errors.New("bye")) // the error message still reaches the client
 func (p *Player) Close(reason error) {
+	first := false
 	p.closeOnce.Do(func() {
+		first = true
 		p.closeErr = reason
 		close(p.done)
 		_ = p.conn.SetReadDeadline(time.Now())
 	})
+	if !first {
+		return
+	}
+	p.mu.Lock()
+	hook := p.onClose
+	p.onClose = nil
+	p.mu.Unlock()
+	if hook != nil {
+		hook(p)
+	}
+}
+
+// setOnClose sets (or with nil, clears) the function Close will call. The
+// matchmaker uses it to hear about players who leave while queued.
+//
+// Example:
+//
+//	p.setOnClose(func(p *Player) { leave <- p })
+//	p.setOnClose(nil) // paired: stop telling the matchmaker
+func (p *Player) setOnClose(fn func(*Player)) {
+	p.mu.Lock()
+	p.onClose = fn
+	p.mu.Unlock()
+}
+
+// alive reports whether the player is still open, without blocking.
+//
+// Example:
+//
+//	p.alive() // true
+//	p.Close(nil)
+//	p.alive() // false
+func (p *Player) alive() bool {
+	select {
+	case <-p.done:
+		return false
+	default:
+		return true
+	}
 }
 
 // wait blocks until both loops have exited and the socket is closed.
