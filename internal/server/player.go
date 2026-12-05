@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cuzup/tiktactoe/internal/protocol"
@@ -44,7 +45,9 @@ type Player struct {
 	closeOnce sync.Once
 	closeErr  error // why the player was closed; read it only after Done()
 
-	loops sync.WaitGroup // readLoop + writeLoop
+	running atomic.Int32  // loops still running (2 → 0)
+	exited  chan struct{} // closed when both loops have returned
+	onExit  func()        // optional; runs once after both loops return
 }
 
 // newPlayer wraps conn. Call start() to begin reading and writing.
@@ -56,24 +59,44 @@ type Player struct {
 //	defer p.Close(nil)
 func newPlayer(id uint64, conn net.Conn, cfg Config) *Player {
 	return &Player{
-		ID:   id,
-		cfg:  cfg,
-		conn: conn,
-		in:   make(chan protocol.Msg, inCap),
-		out:  make(chan protocol.Msg, outCap),
-		done: make(chan struct{}),
+		ID:     id,
+		cfg:    cfg,
+		conn:   conn,
+		in:     make(chan protocol.Msg, inCap),
+		out:    make(chan protocol.Msg, outCap),
+		done:   make(chan struct{}),
+		exited: make(chan struct{}),
 	}
 }
 
-// start launches the two goroutines that own the socket.
+// start launches the two goroutines that own the socket. Set onExit
+// before calling it.
 //
 // Example:
 //
+//	p.onExit = func() { log.Println("player gone") }
 //	p.start() // from now on, messages arrive on p.In()
 func (p *Player) start() {
-	p.loops.Add(2)
+	p.running.Store(2)
 	go p.readLoop()
 	go p.writeLoop()
+}
+
+// loopExited is called by each loop as it returns. The last one out
+// closes exited and runs onExit, so no extra goroutine is needed just to
+// wait for the other two.
+//
+// Example:
+//
+//	readLoop returns  → running 2 → 1, nothing else
+//	writeLoop returns → running 1 → 0, close(exited), onExit()
+func (p *Player) loopExited() {
+	if p.running.Add(-1) == 0 {
+		close(p.exited)
+		if p.onExit != nil {
+			p.onExit()
+		}
+	}
 }
 
 // In is where the client's messages arrive. It is never closed: watch
@@ -161,7 +184,7 @@ func (p *Player) Close(reason error) {
 //
 //	p.Close(nil)
 //	p.wait() // readLoop and writeLoop are gone
-func (p *Player) wait() { p.loops.Wait() }
+func (p *Player) wait() { <-p.exited }
 
 // readLoop decodes messages from the socket and hands them to In().
 //   - Each read must arrive within IdleTimeout, so a vanished client is
@@ -179,7 +202,7 @@ func (p *Player) wait() { p.loops.Wait() }
 //	client writes {"type":"move","cell":4}\n → <-p.In() gives that Msg
 //	client writes "hello\n"                  → error{bad_message}, closed
 func (p *Player) readLoop() {
-	defer p.loops.Done()
+	defer p.loopExited()
 	dec := protocol.NewDecoder(p.conn)
 	for {
 		_ = p.conn.SetReadDeadline(time.Now().Add(p.cfg.IdleTimeout))
@@ -220,7 +243,7 @@ func (p *Player) readLoop() {
 //
 //	p.Send(gameOver); p.Close(nil) → client still receives game_over, then EOF
 func (p *Player) writeLoop() {
-	defer p.loops.Done()
+	defer p.loopExited()
 	defer p.conn.Close()
 
 	enc := protocol.NewEncoder(p.conn)

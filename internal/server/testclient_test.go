@@ -1,0 +1,204 @@
+package server
+
+import (
+	"context"
+	"log/slog"
+	"net"
+	"testing"
+	"time"
+
+	"github.com/cuzup/tiktactoe/internal/protocol"
+)
+
+// startServer runs a real Server on a free local port and returns its
+// address. The server is stopped, and must finish, when the test ends.
+//
+// Example:
+//
+//	addr := startServer(t, testConfig())
+//	c := dial(t, addr)
+func startServer(t *testing.T, cfg Config) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := New(cfg, slog.New(slog.DiscardHandler))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ctx, ln) }()
+
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case err := <-served:
+			if err != nil {
+				t.Errorf("Serve returned %v", err)
+			}
+		case <-time.After(testTimeout):
+			t.Error("server did not stop in time")
+		}
+	})
+	return ln.Addr().String()
+}
+
+// testClient is a tiny scripted client for integration tests. It is NOT
+// the real client (that's internal/client): it just sends what the test
+// says and lets the test check each message the server sends back.
+type testClient struct {
+	t    *testing.T
+	conn net.Conn
+	enc  *protocol.Encoder
+	msgs chan protocol.Msg // server messages; closed when the connection ends
+}
+
+// dial connects a testClient to addr. A background goroutine decodes
+// everything the server sends into c.msgs. The connection is closed when
+// the test ends.
+//
+// Example:
+//
+//	c := dial(t, addr)
+//	c.hello("ann") // sends hello, expects welcome
+func dial(t *testing.T, addr string) *testClient {
+	t.Helper()
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &testClient{
+		t:    t,
+		conn: conn,
+		enc:  protocol.NewEncoder(conn),
+		msgs: make(chan protocol.Msg, 64),
+	}
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		defer close(c.msgs)
+		dec := protocol.NewDecoder(conn)
+		for {
+			m, err := dec.Decode()
+			if err != nil {
+				return
+			}
+			c.msgs <- m
+		}
+	}()
+	t.Cleanup(func() {
+		conn.Close()
+		for range c.msgs { // let the reader finish even if msgs is full
+		}
+		<-readerDone
+	})
+	return c
+}
+
+// send writes one message to the server.
+//
+// Example:
+//
+//	c.send(protocol.NewMove(4))
+func (c *testClient) send(m protocol.Msg) {
+	c.t.Helper()
+	if err := c.enc.Encode(m); err != nil {
+		c.t.Fatalf("send %s: %v", m.Type, err)
+	}
+}
+
+// sendRaw writes raw bytes, for testing input that isn't valid JSON.
+//
+// Example:
+//
+//	c.sendRaw("not json\n")
+func (c *testClient) sendRaw(s string) {
+	c.t.Helper()
+	if _, err := c.conn.Write([]byte(s)); err != nil {
+		c.t.Fatalf("sendRaw: %v", err)
+	}
+}
+
+// next returns the next message from the server, failing the test if none
+// arrives within testTimeout. ok is false if the connection closed.
+//
+// Example:
+//
+//	m, ok := c.next() // m.Type == "waiting", ok == true
+func (c *testClient) next() (protocol.Msg, bool) {
+	c.t.Helper()
+	select {
+	case m, ok := <-c.msgs:
+		return m, ok
+	case <-time.After(testTimeout):
+		c.t.Fatal("no message from server in time")
+		return protocol.Msg{}, false
+	}
+}
+
+// expect returns the next message and fails the test unless it has the
+// given type.
+//
+// Example:
+//
+//	ms := c.expect(protocol.TypeMatchStart) // ms.You == "X" or "O"
+func (c *testClient) expect(typ protocol.MsgType) protocol.Msg {
+	c.t.Helper()
+	m, ok := c.next()
+	if !ok {
+		c.t.Fatalf("connection closed, want %s", typ)
+	}
+	if m.Type != typ {
+		c.t.Fatalf("got %+v, want type %s", m, typ)
+	}
+	return m
+}
+
+// expectError expects an error message with the given code.
+//
+// Example:
+//
+//	c.send(protocol.NewMove(4)) // cell already taken
+//	c.expectError(protocol.CodeCellTaken)
+func (c *testClient) expectError(code protocol.Code) protocol.Msg {
+	c.t.Helper()
+	m := c.expect(protocol.TypeError)
+	if m.Code != code {
+		c.t.Fatalf("error code %q (%s), want %q", m.Code, m.Text, code)
+	}
+	return m
+}
+
+// expectClosed expects the server to close the connection, skipping any
+// messages that arrive first.
+//
+// Example:
+//
+//	c.expectError(protocol.CodeBadVersion)
+//	c.expectClosed()
+func (c *testClient) expectClosed() {
+	c.t.Helper()
+	for {
+		if _, ok := c.next(); !ok {
+			return
+		}
+	}
+}
+
+// hello does the handshake and returns the player ID from welcome.
+//
+// Example:
+//
+//	id := c.hello("ann") // id == 1 for the first client
+func (c *testClient) hello(name string) uint64 {
+	c.t.Helper()
+	c.send(protocol.NewHello(name))
+	return c.expect(protocol.TypeWelcome).PlayerID
+}
+
+// close hangs up, like a client being killed.
+//
+// Example:
+//
+//	c.close() // the server sees EOF
+func (c *testClient) close() { c.conn.Close() }

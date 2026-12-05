@@ -3,18 +3,23 @@
 package main
 
 import (
-	"log"
+	"context"
+	"log/slog"
+	"os"
 
 	"github.com/cuzup/tiktactoe/internal/server"
 )
 
-// main starts the server on port 7777. For now it's the echo server, which
-// sends every message back to its sender.
+// main starts the server on port 7777 with the default settings.
 //
 // Example:
 //
 //	$ go run ./cmd/server
-//	echo server listening on [::]:7777
+//	time=... level=INFO msg=listening addr=[::]:7777
 func main() {
-	log.Fatal(server.ListenAndEcho(":7777"))
+	srv := server.New(server.DefaultConfig(), slog.Default())
+	if err := srv.ListenAndServe(context.Background(), ":7777"); err != nil {
+		slog.Error("server failed", "err", err)
+		os.Exit(1)
+	}
 }
