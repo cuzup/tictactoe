@@ -10,6 +10,24 @@
   --color-foreground: var(--foreground);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
+
+  /* Toast for server errors: fade in, stay ~3s, fade out (class animate-notice). */
+  --animate-notice: notice 3.5s ease forwards;
+  @keyframes notice {
+    0% {
+      opacity: 0;
+      translate: -50% -6px;
+    }
+    8%,
+    80% {
+      opacity: 1;
+      translate: -50% 0;
+    }
+    100% {
+      opacity: 0;
+      translate: -50% 0;
+    }
+  }
 }
 
 @media (prefers-color-scheme: dark) {
@@ -22,5 +40,5 @@
 body {
   background: var(--background);
   color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  font-family: var(--font-sans), system-ui, sans-serif;
 }

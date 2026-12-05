@@ -44,7 +44,7 @@ export function useGame(url: string = serverUrl()): GameControls {
       dispatch({ kind: "connect", name });
       socket.current = openGameSocket(url, name, {
         onMessage: (msg) => {
-          if (gen === generation.current) dispatch({ kind: "server", msg });
+          if (gen === generation.current) dispatch({ kind: "server", msg, at: Date.now() });
         },
         onClose: () => {
           if (gen === generation.current) dispatch({ kind: "closed" });

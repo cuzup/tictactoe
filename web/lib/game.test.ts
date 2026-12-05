@@ -1,6 +1,57 @@
 import { describe, expect, it } from "vitest";
-import { type GameEvent, type GameState, gameReducer, initialState, isMyTurn, statusText } from "@/lib/game";
+import {
+  type GameEvent,
+  type GameState,
+  gameReducer,
+  initialState,
+  isMyTurn,
+  newMarkAt,
+  noticeText,
+  statusText,
+  turnSecondsLeft,
+} from "@/lib/game";
 import { parseServerMsg } from "@/lib/protocol";
+
+describe("turn countdown", () => {
+  /**
+   * at sends one raw server line into the reducer as if it arrived at time t.
+   *
+   * Example: at(s, '{"type":"waiting"}', 1000)
+   */
+  const at = (s: GameState, line: string, t: number) =>
+    gameReducer(s, { kind: "server", msg: parseServerMsg(line)!, at: t });
+
+  // Example: 30s turns, X's turn began at t=1000 → at t=13_300, 18s left
+  it("counts down from match_start and restarts when the turn passes", () => {
+    let s = gameReducer(initialState, { kind: "connect", name: "ann" });
+    s = at(s, '{"type":"match_start","game_id":1,"you":"X","opponent":"bob","turn_timeout_ms":30000}', 1000);
+    expect(turnSecondsLeft(s, 13_300)).toBe(18);
+
+    s = at(s, '{"type":"state","board":".........","turn":"X"}', 1050); // same turn: clock keeps running
+    expect(s.turnStartedAt).toBe(1000);
+
+    s = at(s, '{"type":"state","board":"....X....","turn":"O","last_move":4}', 20_000); // O's turn: restart
+    expect(turnSecondsLeft(s, 20_000)).toBe(30);
+    expect(turnSecondsLeft(s, 99_999)).toBe(0); // never negative
+  });
+
+  // Example: no turn_timeout_ms from the server → no countdown shown
+  it("shows nothing without a timeout or outside a game", () => {
+    let s = gameReducer(initialState, { kind: "connect", name: "ann" });
+    expect(turnSecondsLeft(s, 0)).toBeNull();
+    s = at(s, '{"type":"match_start","game_id":1,"you":"X","opponent":"bob"}', 1000);
+    expect(turnSecondsLeft(s, 2000)).toBeNull();
+  });
+});
+
+describe("noticeText", () => {
+  // Example: cell_taken → "That square is already taken."
+  it("explains each move error in plain words", () => {
+    expect(noticeText({ code: "cell_taken", msg: "x", seq: 1 })).toBe("That square is already taken.");
+    expect(noticeText({ code: "not_your_turn", msg: "x", seq: 1 })).toBe("Wait for your turn.");
+    expect(noticeText({ code: "bad_message", msg: "server says why", seq: 1 })).toBe("server says why");
+  });
+});
 
 /**
  * play feeds a list of events into the reducer, starting from initialState
@@ -64,6 +115,17 @@ describe("gameReducer", () => {
 
     s = play(['{"type":"error","code":"bad_cell","msg":"cell 9"}'], s);
     expect(s.notice?.seq).toBe(2); // same error again still counts as new
+  });
+
+  // Example: board "XX.OO....", then game_over with "XXXOO...." → last move 2
+  it("works out the final move from the game_over board", () => {
+    const s = play([
+      ...START_AS_X,
+      '{"type":"state","board":"XX.OO....","turn":"X","last_move":4}',
+      '{"type":"game_over","board":"XXXOO....","result":"win","reason":"line"}',
+    ]);
+    expect(s.lastMove).toBe(2);
+    expect(newMarkAt("XOXXOOOXX", "XOXXOOOXX")).toBeNull(); // nothing new (e.g. a timeout)
   });
 
   // Example: game_over win/line → "over", score 1-0-0

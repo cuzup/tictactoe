@@ -10,8 +10,12 @@ describe("parseServerMsg", () => {
       ['{"type":"welcome","player_id":1}', { type: "welcome", player_id: 1 }],
       ['{"type":"waiting"}', { type: "waiting" }],
       [
-        '{"type":"match_start","game_id":3,"you":"X","opponent":"bob"}',
-        { type: "match_start", game_id: 3, you: "X", opponent: "bob" },
+        '{"type":"match_start","game_id":3,"you":"X","opponent":"bob","turn_timeout_ms":30000}',
+        { type: "match_start", game_id: 3, you: "X", opponent: "bob", turn_timeout_ms: 30000 },
+      ],
+      [
+        '{"type":"match_start","game_id":3,"you":"O","opponent":"bob"}',
+        { type: "match_start", game_id: 3, you: "O", opponent: "bob" },
       ],
       ['{"type":"state","board":".........","turn":"X"}', { type: "state", board: ".........", turn: "X" }],
       [

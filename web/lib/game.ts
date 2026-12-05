@@ -32,6 +32,8 @@ export interface GameState {
   turn: Mark | null;
   lastMove: number | null;
   pendingMove: number | null; // sent, waiting for the server's answer
+  turnTimeoutMs: number | null; // how long each move may take, from match_start
+  turnStartedAt: number | null; // when the current turn began (ms since epoch), for the countdown
 
   result: Result | null; // of the last finished game
   reason: Reason | null;
@@ -45,7 +47,7 @@ export interface GameState {
 /** Everything that can happen, from the user, the server or the socket. */
 export type GameEvent =
   | { kind: "connect"; name: string } // user pressed Play
-  | { kind: "server"; msg: ServerMsg } // a message arrived
+  | { kind: "server"; msg: ServerMsg; at?: number } // a message arrived; at = Date.now() when it did
   | { kind: "move_sent"; cell: number }
   | { kind: "requeue_sent" } // user pressed Play again
   | { kind: "left" } // user pressed Leave
@@ -66,6 +68,8 @@ export const initialState: GameState = {
   turn: null,
   lastMove: null,
   pendingMove: null,
+  turnTimeoutMs: null,
+  turnStartedAt: null,
   result: null,
   reason: null,
   score: { wins: 0, losses: 0, draws: 0 },
@@ -91,7 +95,7 @@ export function gameReducer(state: GameState, event: GameEvent): GameState {
       return { ...initialState, phase: "connecting", name: event.name, score: state.score };
 
     case "server":
-      return onServer(state, event.msg);
+      return onServer(state, event.msg, event.at ?? null);
 
     case "move_sent":
       return { ...state, pendingMove: event.cell };
@@ -113,14 +117,15 @@ export function gameReducer(state: GameState, event: GameEvent): GameState {
 }
 
 /**
- * onServer applies one server message.
+ * onServer applies one server message. at is when it arrived; the reducer
+ * doesn't read the clock itself so it stays pure (same input, same output).
  *
  * Example:
  *
- *   onServer(s, { type: "state", board: "....X....", turn: "O", last_move: 4 })
- *   // → board updated, O to move, last move highlighted at 4
+ *   onServer(s, { type: "state", board: "....X....", turn: "O", last_move: 4 }, now)
+ *   // → board updated, O to move, last move highlighted at 4, O's clock starts at now
  */
-function onServer(state: GameState, msg: ServerMsg): GameState {
+function onServer(state: GameState, msg: ServerMsg, at: number | null): GameState {
   switch (msg.type) {
     case "welcome":
       return { ...state, playerId: msg.player_id };
@@ -139,18 +144,23 @@ function onServer(state: GameState, msg: ServerMsg): GameState {
         turn: "X",
         lastMove: null,
         pendingMove: null,
+        turnTimeoutMs: msg.turn_timeout_ms ?? null,
+        turnStartedAt: at,
         result: null,
         reason: null,
         notice: null,
       };
 
     case "state":
+      // The server restarts the turn clock only when the turn changes
+      // hands, so only then do we restart ours.
       return {
         ...state,
         board: msg.board,
         turn: msg.turn,
         lastMove: msg.last_move ?? null,
         pendingMove: null,
+        turnStartedAt: msg.turn !== state.turn || state.turnStartedAt === null ? at : state.turnStartedAt,
       };
 
     case "game_over": {
@@ -166,10 +176,12 @@ function onServer(state: GameState, msg: ServerMsg): GameState {
         ...state,
         phase: "over",
         board,
+        lastMove: newMarkAt(state.board, board) ?? state.lastMove,
         result: msg.result,
         reason: msg.reason,
         turn: null,
         pendingMove: null,
+        turnStartedAt: null,
         score,
       };
     }
@@ -192,12 +204,57 @@ function onServer(state: GameState, msg: ServerMsg): GameState {
 }
 
 /**
+ * newMarkAt finds the square that was empty before and has a mark now.
+ * game_over carries the final board but no last_move, so this recovers
+ * the winning move for highlighting.
+ *
+ * Example: newMarkAt("XX.OO....", "XXXOO....") → 2
+ */
+export function newMarkAt(before: string, after: string): number | null {
+  for (let i = 0; i < 9; i++) {
+    if (before[i] === "." && after[i] !== undefined && after[i] !== ".") return i;
+  }
+  return null;
+}
+
+/**
  * closed moves to the "closed" screen with a reason and a message.
  *
  * Example: closed(s, "left", "You left the game.") → phase "closed"
  */
 function closed(state: GameState, reason: ClosedReason, text: string): GameState {
   return { ...state, phase: "closed", closedReason: reason, closedText: text, turn: null, pendingMove: null };
+}
+
+/**
+ * turnSecondsLeft is the countdown shown during a game: whole seconds left
+ * for the current move, or null when there's no clock to show.
+ *
+ * Example: 30s turn started 12.3s ago → 18
+ */
+export function turnSecondsLeft(s: GameState, now: number): number | null {
+  if (s.phase !== "playing" || s.turnTimeoutMs === null || s.turnStartedAt === null) return null;
+  return Math.max(0, Math.ceil((s.turnStartedAt + s.turnTimeoutMs - now) / 1000));
+}
+
+/**
+ * noticeText turns a server error into a short, friendly sentence.
+ *
+ * Example: noticeText({ code: "cell_taken", ... }) → "That square is already taken."
+ */
+export function noticeText(n: Notice): string {
+  switch (n.code) {
+    case "cell_taken":
+      return "That square is already taken.";
+    case "bad_cell":
+      return "That isn't a square on the board.";
+    case "not_your_turn":
+      return "Wait for your turn.";
+    case "game_over":
+      return "This game is already over.";
+    default:
+      return n.msg || "The server didn't accept that.";
+  }
 }
 
 /**

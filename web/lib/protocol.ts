@@ -21,7 +21,8 @@ export type ErrorCode =
 export type ServerMsg =
   | { type: "welcome"; player_id: number }
   | { type: "waiting" }
-  | { type: "match_start"; game_id: number; you: Mark; opponent: string }
+  // turn_timeout_ms: how long each move may take (older servers leave it out)
+  | { type: "match_start"; game_id: number; you: Mark; opponent: string; turn_timeout_ms?: number }
   | { type: "state"; board: string; turn: Mark; last_move?: number }
   // result is missing on a shutdown (nobody won); board is missing when
   // the player wasn't in a game.
@@ -101,10 +102,12 @@ export function parseServerMsg(line: string): ServerMsg | null {
       return typeof m.player_id === "number" ? { type: "welcome", player_id: m.player_id } : null;
     case "waiting":
       return { type: "waiting" };
-    case "match_start":
-      return typeof m.game_id === "number" && isMark(m.you) && typeof m.opponent === "string"
-        ? { type: "match_start", game_id: m.game_id, you: m.you, opponent: m.opponent }
-        : null;
+    case "match_start": {
+      if (typeof m.game_id !== "number" || !isMark(m.you) || typeof m.opponent !== "string") return null;
+      const msg: ServerMsg = { type: "match_start", game_id: m.game_id, you: m.you, opponent: m.opponent };
+      if (typeof m.turn_timeout_ms === "number" && m.turn_timeout_ms > 0) msg.turn_timeout_ms = m.turn_timeout_ms;
+      return msg;
+    }
     case "state":
       if (!isBoardString(m.board) || !isMark(m.turn)) return null;
       if (m.last_move !== undefined && !isCell(m.last_move)) return null;
