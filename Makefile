@@ -1,8 +1,11 @@
 GO      ?= go
 BIN     := bin
 ADDR    ?= :7777
+# for the demo targets: where the bots connect and how many games each plays
+CLIENT_ADDR ?= localhost:7777
+GAMES       ?= 3
 
-.PHONY: all build test vet fmt run-server clean
+.PHONY: all build test vet fmt run-server clean demo-1 demo-2 demo-10 demo-100
 
 all: vet test build
 
@@ -21,6 +24,11 @@ fmt:
 
 run-server:
 	$(GO) run ./cmd/server
+
+# Run N bot clients against a server that's already running (make run-server).
+# demo-1 shows a single client waiting for an opponent: press Ctrl-C to stop it.
+demo-1 demo-2 demo-10 demo-100: build
+	$(BIN)/client -addr $(CLIENT_ADDR) -n $(subst demo-,,$@) -games $(GAMES) -random $(if $(filter demo-1 demo-2,$@),-delay 300ms,-quiet)
 
 clean:
 	rm -rf $(BIN)
