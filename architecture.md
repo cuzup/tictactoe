@@ -1,9 +1,10 @@
 # Tic-Tac-Toe over the Network: Architecture
 
-This document describes the architecture of the two binaries:
+This document describes the architecture of the three parts:
 
-- **`server`**: a single process. It accepts TCP connections, pairs clients and runs games. It checks every rule.
-- **`client`**: run as 1–100+ instances. It is either a human terminal UI or a bot. It only displays the game and sends moves.
+- **`server`** (Go): a single process. It accepts TCP connections (and WebSocket connections from browsers), pairs clients and runs games. It checks every rule.
+- **web app** (Next.js, `web/`): how people play, in a browser. It only displays the game and sends moves.
+- **`client`** (Go): a bot client, run as 1–100+ instances with one command. It's how the server is load-tested, and a ready-made opponent for the web app.
 
 Contents:
 
@@ -30,33 +31,36 @@ Contents:
 ## 1. System context
 
 ```
-      client machines (1, 2, 10, 100 ... instances)                       one server process
+      clients (1, 2, 10, 100 ... instances)                                one server process
+
  ┌──────────────────────────────┐
- │ client #1  (interactive TUI) │──┐
- └──────────────────────────────┘  │
- ┌──────────────────────────────┐  │     TCP, newline-delimited JSON
- │ client #2  (interactive TUI) │──┤     one connection per client      ┌──────────────────────────┐
- └──────────────────────────────┘  │     long-lived, both directions    │                          │
- ┌──────────────────────────────┐  ├───────────────────────────────────►│   server  :7777          │
- │ client #3  (-bot)            │──┤                                    │                          │
- └──────────────────────────────┘  │                                    │  - accepts connections   │
-              ...                  │                                    │  - handshake (hello)     │
- ┌──────────────────────────────┐  │                                    │  - FIFO matchmaking      │
- │ client #100 (-bot)           │──┘                                    │  - 1 goroutine per game  │
- └──────────────────────────────┘                                       │  - checks every rule     │
-                                                                        │  - in memory, no DB      │
-   scripts/load.sh N  ──spawns──►  N × `client -bot`                    └──────────────────────────┘
+ │ browser: web app (Next.js)   │──┐  WebSocket ws://host:7778/ws
+ └──────────────────────────────┘  │  (same JSON lines)                 ┌──────────────────────────┐
+ ┌──────────────────────────────┐  │                                    │   server                 │
+ │ browser: web app (Next.js)   │──┼───────────────────────────────────►│     :7778  WebSocket     │
+ └──────────────────────────────┘  │                                    │     :7777  TCP           │
+                                   │                                    │                          │
+ ┌──────────────────────────────┐  │  TCP, newline-delimited JSON       │  - accepts connections   │
+ │ bin/client -n 100            │──┼───────────────────────────────────►│  - handshake (hello)     │
+ │ (100 bot goroutines,         │  │  one connection per client,        │  - FIFO matchmaking      │
+ │  one connection each)        │  │  long-lived, both directions       │  - 1 goroutine per game  │
+ └──────────────────────────────┘  │                                    │  - checks every rule     │
+ ┌──────────────────────────────┐  │                                    │  - in memory, no DB      │
+ │ nc localhost 7777 (by hand)  │──┘                                    └──────────────────────────┘
+ └──────────────────────────────┘
 ```
+
+All clients meet in the same matchmaker: a person in a browser can play a Go bot or someone using `nc`.
 
 Key properties:
 
 | Property | Decision |
 |---|---|
-| Transport | Plain TCP, one JSON object per line (`\n` terminated) |
+| Transport | TCP with one JSON object per line (`\n` terminated). Browsers use WebSocket carrying the same lines (one per WebSocket message) |
 | Rule checking | Server only. Clients never decide the outcome |
 | State | In memory, in one process. Nothing survives a restart |
 | Concurrency model | Goroutines plus channels. A game's board is owned by one goroutine, so it needs no lock |
-| Dependencies | Standard library only (tests may use `goleak`) |
+| Dependencies | Go: standard library plus `gorilla/websocket` (tests also use `goleak`). Web: Next.js, React, Tailwind |
 
 ---
 
@@ -65,19 +69,23 @@ Key properties:
 ```
 tiktactoe/
 ├── cmd/
-│   ├── server/main.go          flags, signals, logger → server.New(cfg).Run(ctx)
-│   └── client/main.go          flags → client.Run(ctx, cfg) with TUI or Bot driver
+│   ├── server/main.go          flags, signals, logger → server.New(cfg).ListenAndServe(ctx)
+│   └── client/main.go          flags → N × client.Play(ctx, opts) at once, summary, exit code
 ├── internal/
 │   ├── game/                   pure rules, no I/O
 │   ├── protocol/               message types + line-JSON codec
-│   ├── server/                 server.go, player.go, matchmaker.go, session.go
-│   └── client/                 client.go, tui.go, bot.go
-├── scripts/load.sh
+│   ├── server/                 server.go, ws.go, player.go, matchmaker.go, session.go, config.go
+│   └── client/                 client.go (bot connection loop), bot.go (move strategy)
+├── web/                        Next.js app (TypeScript)
+│   ├── app/                    layout.tsx, page.tsx
+│   ├── components/             Game, BoardGrid, NameForm, TurnTimer, NoticeToast, ...
+│   ├── lib/                    protocol.ts, board.ts, game.ts (reducer), socket.ts, useGame.ts
+│   └── e2e/                    Playwright browser tests
 ├── Makefile
 └── README.md
 ```
 
-Dependencies point downward only. `game` and `protocol` don't import each other or anything above them:
+Go dependencies point downward only. `game` and `protocol` don't import each other or anything above them:
 
 ```
         cmd/server                      cmd/client
@@ -88,11 +96,11 @@ Dependencies point downward only. `game` and `protocol` don't import each other 
         │       └──────────┐  ┌─────────┘       │
         ▼                  ▼  ▼                 ▼
   internal/game      internal/protocol     internal/game
-  (rules)            (wire format)         (board rendering / bot
-                                            uses Board helpers)
+  (rules)            (wire format)         (bot strategy uses
+                                            Board helpers)
 ```
 
-`internal/client` imports `game` only for `Board` parsing, rendering and the bot's win/block checks. It never decides who wins.
+`internal/client` imports `game` only for the bot's win/block checks. It never decides who wins. Neither client imports `internal/server`: both talk to it over the network. The web app re-declares the protocol in TypeScript (`web/lib/protocol.ts`); its tests parse the exact JSON lines the Go server sends, so the two can't drift silently.
 
 ---
 
@@ -166,26 +174,32 @@ type Server struct {
     sessions sync.WaitGroup   // running sessions
     conns    sync.WaitGroup   // live players
     nextID   atomic.Uint64
-    stats    Stats            // atomic counters
+    connected, gamesActive, gamesTotal atomic.Int64   // stats
+    upgrader websocket.Upgrader                       // for /ws
 }
 
-func (s *Server) Run(ctx context.Context) error
+func (s *Server) ListenAndServe(ctx context.Context) error            // TCP + WebSocket from cfg
+func (s *Server) Serve(ctx context.Context, ln net.Listener) error     // TCP only (tests)
+func (s *Server) ServeWithWS(ctx context.Context, ln, wsLn net.Listener) error
 ```
 
 ```
- Run(ctx)
+ ServeWithWS(ctx, ln, wsLn)
    │
-   ├─► ln := net.Listen("tcp", cfg.Addr)
    ├─► go mm.Run(ctx)                         // matchmaker
    ├─► go stats ticker (optional)
-   ├─► go func(){ <-ctx.Done(); ln.Close() }  // unblocks Accept
+   ├─► go serveWS(ctx, wsLn)                  // HTTP server for GET /ws (see 4.1)
+   ├─► context.AfterFunc(ctx, ln.Close)       // unblocks Accept
    │
    └─► accept loop ──────────────────────────────────────────────────────────┐
          conn, err := ln.Accept()                                            │
            ├─ err && ctx done        → break, go to shutdown                 │
            ├─ err temporary          → back off (5ms → 1s) and retry         │
-           ├─ live conns ≥ MaxConns  → write error "server_full", close      │
-           └─ ok → go s.handle(ctx, conn) ───────────────────────────────────┘
+           └─ ok → go s.serveConn(ctx, conn) ────────────────────────────────┘
+
+ serveConn(ctx, conn)                    // shared by TCP and WebSocket
+   ├─ connected+1 > MaxConns  → write error "server_full", close
+   └─ else handle(ctx, conn)
 
  handle(ctx, conn)
    ├─► p := newPlayer(id, conn, cfg); p.start()     // starts read/write loops
@@ -200,6 +214,24 @@ func (s *Server) Run(ctx context.Context) error
    ├─► sessions see ctx.Done → send game_over{reason: shutdown}
    └─► wait sessions + conns, up to ShutdownGrace, then force-close
 ```
+
+### 4.1 WebSocket transport (browsers)
+
+File: `internal/server/ws.go`
+
+Browsers can't open raw TCP sockets, so a small HTTP server answers `GET /ws` on `cfg.WSAddr` (`:7778`). After the upgrade, the connection is wrapped in **`wsConn`, an adapter that implements `net.Conn`**, and goes through the same `serveConn` → `handle` path as TCP. Nothing after that point knows the difference.
+
+```
+ GET /ws ──► origin check ──► conns.Add(1) ──► Upgrade ──► wsConn{ws} ──► serveConn ──► Player ...
+               │                                              │
+               └─ unknown website → 403                       ├─ Read:  each incoming WS message + "\n"
+                                                              ├─ Write: one outgoing WS text message per call
+                                                              └─ deadlines map to the WebSocket's deadlines
+```
+
+- **Why gorilla/websocket:** `Player.Close` stops reading by moving the read deadline to "now", then still writes the final `game_over`. With gorilla a passed read deadline only ends reading, so that still works. (With `coder/websocket` an expired deadline closes the whole connection.)
+- **Origin check:** requests with no `Origin` (Go tests, CLIs) and same-origin requests are allowed; other sites must match `-ws-origins` (default `localhost:3000,127.0.0.1:3000`).
+- **Shutdown:** the connection is counted (`conns.Add`) *before* the upgrade, while `http.Server.Shutdown` still waits for the handler. After the upgrade, the normal player shutdown path closes it.
 
 ---
 
@@ -343,14 +375,14 @@ Notes:
 File: `internal/server/session.go`
 
 ```go
-type Session struct {
+type session struct {
     ID      uint64
     players [2]*Player        // index by game.Mark: X=0, O=1
     g       game.Game
-    timer   *time.Timer       // turn timeout, reset after each move
+    timer   *time.Timer       // turn timeout, reset after each valid move
 }
 
-func runSession(ctx context.Context, x, o *Player, cfg Config, mm *Matchmaker)
+func (s *Server) runSession(ctx context.Context, x, o *Player)   // the Server gives it cfg, log and mm
 ```
 
 ### 7.1 State machine
@@ -522,13 +554,15 @@ Files: `internal/protocol/messages.go`, `codec.go`
 
 You can debug it by hand: `nc localhost 7777` and type `{"type":"hello","name":"me","version":1}`.
 
+Over WebSocket the bytes are the same: the server sends one line per WebSocket message, and treats each incoming WebSocket message as one line (the trailing `\n` is optional for browsers).
+
 ### 10.2 Message struct
 
-One flat struct with `omitempty`. With only about 10 message types, that's simpler than a typed envelope with `json.RawMessage`.
+One flat struct with `omitempty`. With only about 10 message types, that's simpler than a typed envelope with `json.RawMessage`. `Type`, `Result`, `Reason` and `Code` are named string types (`MsgType`, ...) with constants, so typos don't compile.
 
 ```go
 type Msg struct {
-    Type     string `json:"type"`
+    Type     MsgType `json:"type"`
     // client → server
     Name     string `json:"name,omitempty"`
     Version  int    `json:"version,omitempty"`
@@ -538,6 +572,7 @@ type Msg struct {
     GameID   uint64 `json:"game_id,omitempty"`
     You      string `json:"you,omitempty"`      // "X" | "O"
     Opponent string `json:"opponent,omitempty"`
+    TurnTimeoutMs int64 `json:"turn_timeout_ms,omitempty"` // for the client's countdown
     Board    string `json:"board,omitempty"`    // 9 chars: X, O, .
     Turn     string `json:"turn,omitempty"`
     LastMove *int   `json:"last_move,omitempty"`
@@ -555,9 +590,11 @@ type Msg struct {
  ─────────────────────────────────         ──────────────────────────────────────────────
  hello   {name, version:1}                 welcome     {player_id}
  move    {cell: 0..8}                      waiting     {}
- requeue {}                                match_start {game_id, you, opponent}
+ requeue {}                                match_start {game_id, you, opponent, turn_timeout_ms}
  quit    {}                                state       {board, turn, last_move?}
-                                           game_over   {result, reason, board}
+                                           game_over   {result?, reason, board?}
+                                             (no result on reason=shutdown; no board
+                                              if the player wasn't in a game)
                                            error       {code, msg}
 
  error codes: bad_message, bad_version, handshake_required, not_your_turn,
@@ -576,77 +613,81 @@ func NewEncoder(w io.Writer) *Encoder
 func (e *Encoder) Encode(m Msg) error              // json.Marshal + '\n' + Flush
 ```
 
-Both binaries use the same package, so the protocol can't drift between them.
+Both Go binaries use the same package, so the protocol can't drift between them. The web app's copy is checked by tests against real server output.
 
 ---
 
-## 11. Component: Client
+## 11. Component: Clients
 
-Files: `internal/client/client.go`, `tui.go`, `bot.go`
+There are two clients. Neither checks rules: the server's `error` and `game_over` are what count.
 
-### 11.1 Structure
+### 11.1 Go bot client
 
-```
- ┌──────────────────────────────────── client process ────────────────────────────────────┐
- │                                                                                         │
- │   ┌───────────────┐   net msgs   ┌──────────────────────────────────────────────┐       │
- │   │ netReader     │─────────────►│                Event loop                    │       │
- │   │ goroutine     │  (chan Msg)  │  state: myMark, board, turn, gamesLeft       │       │
- │   │ dec.Decode()  │              │                                              │       │
- │   └───────▲───────┘              │  select {                                    │       │
- │           │                      │    case m := <-netCh:   update state;        │       │
- │       TCP │                      │                         driver.OnEvent(m)    │       │
- │           │                      │    case mv := <-moveCh: enc.Encode(move)     │       │
- │   ┌───────┴───────┐              │    case err := <-errCh: exit                 │       │
- │   │ Encoder       │◄─────────────│    case <-ctx.Done():   send quit, exit      │       │
- │   │ (event loop   │   move/quit  │  }                                           │       │
- │   │  only writer) │   requeue    └───────────────┬──────────────▲───────────────┘       │
- │   └───────────────┘                              │ OnEvent      │ moveCh               │
- │                                                  ▼              │                      │
- │                               ┌──────────────── Driver interface ───────────────┐      │
- │                               │  OnEvent(m Msg, st State)                       │      │
- │                               └───────┬───────────────────────────────┬─────────┘      │
- │                                       │                               │                │
- │                       ┌───────────────▼─────────────┐   ┌─────────────▼──────────────┐ │
- │                       │ TUI driver (default)        │   │ Bot driver (-bot)          │ │
- │                       │  - render board to stdout   │   │  - on my turn: pick cell   │ │
- │                       │  - stdinReader goroutine    │   │    (win > block > center > │ │
- │                       │    → parse "1".."9" → cell  │   │     corner > random)       │ │
- │                       │    → moveCh                 │   │  - optional -delay         │ │
- │                       │  - prompt only on my turn   │   │  - → moveCh                │ │
- │                       │  - "q" → quit               │   │  - on game_over: requeue   │ │
- │                       │  - after game: ask again?   │   │    while gamesLeft > 0     │ │
- │                       └─────────────────────────────┘   └────────────────────────────┘ │
- └─────────────────────────────────────────────────────────────────────────────────────────┘
-```
-
-- Stdin and the network are read by **separate goroutines** that feed one `select`. The UI keeps showing opponent moves, disconnects and timeouts while the user hasn't typed anything.
-- The client doesn't check rules. Local checks (e.g. "cell taken") are only shortcuts for convenience. The server's `error` is what counts.
-- Exit codes: `0` normal finish, `1` connection/protocol failure, `2` bad flags. `load.sh` uses them to count results.
-
-### 11.2 TUI rendering (example)
+Files: `internal/client/client.go`, `bot.go`, `cmd/client/main.go`
 
 ```
- Game #17 — you are X vs "bob"
-
-   X │ 2 │ O
-  ───┼───┼───
-   4 │ X │ 6         free cells show their number (1..9)
-  ───┼───┼───
-   7 │ 8 │ O
-
- Your turn (X) > _
+ cmd/client  -n 100 -games 3
+   │
+   ├─ for i in 1..N: go client.Play(ctx, Options{Name: "bot-i", Games: 3, ...})
+   │
+   │    Play (one bot, one TCP connection)
+   │    ┌───────────────────────────────────────────────────────────────────┐
+   │    │ readMessages goroutine: dec.Decode() → chan Msg (closed on EOF)   │
+   │    │                                                                   │
+   │    │ loop: select { m := <-msgs  |  <-ctx.Done() → send quit, return } │
+   │    │   match_start → remember my mark                                  │
+   │    │   state, my turn → (optional -delay) → ChooseMove → send move     │
+   │    │   game_over → record result; requeue, or quit after G games       │
+   │    │   error server_full / shutdown / EOF → return a clear error       │
+   │    └───────────────────────────────────────────────────────────────────┘
+   │
+   └─ wait all → one line per bot (unless -quiet) +
+      "clients=100 done=100 cancelled=0 failed=0 results=300 win=… lose=… draw=… elapsed=…"
 ```
 
-### 11.3 Load script
+- **Strategy** (`ChooseMove`, a pure function): win now > block the opponent's win > center > random corner > random cell. It tries moves on a copy of the board (`Board` is an array, so copying is free). Two of these bots always draw, so `-random` (random legal moves) is there to make demos produce wins and losses.
+- **Exit codes:** `0` all bots finished (or Ctrl-C), `1` any bot failed (no server, connection lost, server full), `2` bad flags.
+- `make demo-1 / demo-2 / demo-10 / demo-100` run it against a running server.
+
+### 11.2 Web app
+
+Files: `web/lib/*`, `web/components/*`, `web/app/page.tsx`
 
 ```
- scripts/load.sh 100
-   ├─ go build ./cmd/client
-   ├─ for i in 1..100: ./client -bot -quiet -name bot$i -games ${GAMES:-1} &  (collect PIDs)
-   ├─ wait for all, collect exit codes
-   └─ print: started=100 ok=100 failed=0 elapsed=…
+ ┌───────────────────────────── browser tab ─────────────────────────────┐
+ │                                                                        │
+ │  components (draw only)          lib (plain TypeScript, unit tested)   │
+ │  ┌────────────────────┐         ┌────────────────────────────────────┐ │
+ │  │ Game               │ state   │ game.ts   gameReducer(state, event)│ │
+ │  │  ├ NameForm        │◄────────│           pure: same input, same   │ │
+ │  │  ├ BoardGrid       │         │           output; never touches    │ │
+ │  │  ├ TurnTimer       │ actions │           the network or the clock │ │
+ │  │  ├ NoticeToast     │────────►│ useGame.ts  useReducer + socket ref│ │
+ │  │  └ Score, Button   │         │ socket.ts   WebSocket: hello on    │ │
+ │  └────────────────────┘         │             open, parse each line  │ │
+ │                                 │ protocol.ts types, parse, encode   │ │
+ │                                 │ board.ts    winningLine, freeCells │ │
+ │                                 └──────────────────┬─────────────────┘ │
+ └────────────────────────────────────────────────────┼───────────────────┘
+                                                      │ WebSocket
+                                                      ▼
+                                             server :7778/ws
 ```
+
+Screens are phases of one state machine:
+
+```
+   idle ──Play──► connecting ──welcome/waiting──► waiting ──match_start──► playing ──game_over──► over
+    ▲                                                ▲                                            │
+    │ Cancel / Leave / Change name                   └──────────────── Play again ────────────────┘
+    │
+  closed ◄── server_full / shutdown / rejected / connection lost (from any phase)
+```
+
+- **Logic stays out of React.** The reducer and socket code are plain TypeScript, so they're tested in Node, including against the real Go binary.
+- **The reducer stays pure:** the hook stamps each message with its arrival time (`at`), which the reducer stores for the turn countdown instead of reading the clock.
+- The board only accepts clicks on our turn and while no move is in flight; keys 1–9 also play. The final move is worked out from the `game_over` board (which has no `last_move`) to highlight it.
+- Server errors (`cell_taken`, ...) show as a short toast; the player keeps their turn, exactly like the server says.
 
 ---
 
@@ -750,7 +791,8 @@ Files: `internal/client/client.go`, `tui.go`, `bot.go`
 | 14 | Too many connections | accept loop vs `MaxConns` | `error{server_full}`, close |
 | 15 | Accept error (e.g. EMFILE) | accept loop | exponential backoff, keep running |
 | 16 | Server SIGINT/SIGTERM | `signal.NotifyContext` | graceful shutdown (§14) |
-| 17 | Server dies (client side) | client netReader EOF | print "connection lost", exit 1 |
+| 17 | Server dies (client side) | bot: reader EOF; web: socket `onclose` | bot returns `ErrConnectionLost`, exit 1; web shows "Lost the connection" + Reconnect |
+| 18 | Browser on an unknown website opens `/ws` | origin check in the upgrader | HTTP 403, no connection |
 
 ---
 
@@ -788,7 +830,9 @@ Writers drain their `out` buffer within `WriteTimeout` after `done`, so clients 
 
 | Flag | Default | Purpose |
 |---|---|---|
-| `-addr` | `:7777` | listen address |
+| `-addr` | `:7777` | TCP listen address |
+| `-ws-addr` | `:7778` (`""` = off) | WebSocket listen address (`GET /ws`) |
+| `-ws-origins` | `localhost:3000,127.0.0.1:3000` | browser origins allowed on `/ws` (`*` patterns allowed) |
 | `-turn-timeout` | `30s` | time a player has to move |
 | `-handshake-timeout` | `10s` | time to send `hello` |
 | `-idle-timeout` | `2m` | read deadline per message |
@@ -799,50 +843,67 @@ Writers drain their `out` buffer within `WriteTimeout` after `done`, so clients 
 | `-stats-interval` | `10s` (`0` = off) | periodic counters log |
 | `-log-level` | `info` | `debug` logs each message |
 
-### Client (`cmd/client`)
+### Bot client (`cmd/client`)
 
 | Flag | Default | Purpose |
 |---|---|---|
-| `-addr` | `localhost:7777` | server address |
-| `-name` | `$USER` / `bot-<pid>` | display name |
-| `-bot` | `false` | play automatically |
-| `-games` | `1` | games to play before exiting (`0` = forever) |
-| `-delay` | `0` (bot) | delay before each bot move, for watching |
-| `-quiet` | `false` | bot: print only the final summary line |
+| `-addr` | `localhost:7777` | server TCP address |
+| `-name` | `bot` | name; with `-n > 1` bots are `bot-1`, `bot-2`, ... |
+| `-n` | `1` | how many bot clients to run at once |
+| `-games` | `1` | games per bot (`0` = until Ctrl-C) |
+| `-delay` | `0` | pause before each move, to make games watchable |
+| `-random` | `false` | random legal moves instead of the strategy |
+| `-quiet` | `false` | print only the summary line |
+
+### Web app (`web/`)
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `NEXT_PUBLIC_SERVER_URL` | `ws://localhost:7778/ws` | the server's WebSocket URL (read at build/dev time) |
 
 ---
 
 ## 16. Testing architecture
 
 ```
- ┌────────────────────────── go test -race ./... ──────────────────────────┐
- │                                                                          │
- │  internal/game        table tests: 8 lines × 2 marks, draw, last-cell    │
- │                       win, every error, turn alternation                 │
- │                                                                          │
- │  internal/protocol    encode/decode round trip, cell=0 kept by *int,     │
- │                       line-too-long, bad JSON, EOF mid-line              │
- │                                                                          │
- │  internal/server      integration: real server on 127.0.0.1:0,           │
- │                       short timeouts, scripted test clients              │
- │     ├─ two clients play a scripted game → win / lose received            │
- │     ├─ draw game                                                         │
- │     ├─ invalid move → error, same turn                                   │
- │     ├─ move out of turn → error                                          │
- │     ├─ disconnect mid-game → opponent_left                               │
- │     ├─ disconnect while queued → next two clients pair with each other   │
- │     ├─ turn timeout → timeout result                                     │
- │     ├─ no hello → closed                                                 │
- │     ├─ requeue → second game starts                                      │
- │     ├─ 100 bot clients → 50 games, 100 game_over, wins == losses         │
- │     ├─ shutdown during games → everyone gets reason=shutdown             │
- │     └─ goleak.VerifyNone after each test                                 │
- │                                                                          │
- │  internal/client      bot strategy unit tests (takes win, blocks loss)   │
- │                       client ↔ server smoke test using the bot driver    │
- └──────────────────────────────────────────────────────────────────────────┘
+ ┌────────────────────────── go test -race ./...  (make test) ──────────────┐
+ │                                                                           │
+ │  internal/game        table tests: 8 lines × 2 marks, draw, last-cell     │
+ │                       win, every error, rejected moves change nothing     │
+ │                                                                           │
+ │  internal/protocol    encode/decode round trip, cell=0 kept by *int,      │
+ │                       line-too-long, bad JSON, EOF mid-line               │
+ │                                                                           │
+ │  internal/server      unit: Player (net.Pipe: slow client, flood, idle,   │
+ │                       drain on close), Matchmaker (FIFO, dead players)    │
+ │                       integration: real server on 127.0.0.1:0 (TCP+WS),  │
+ │                       short timeouts, scripted test clients:              │
+ │     ├─ full games: X wins, O wins, draw, win on the 9th move              │
+ │     ├─ every invalid move → right error code, same turn                   │
+ │     ├─ disconnect / quit / both leave / turn timeout                      │
+ │     ├─ requeue → second game; post-game timeout                           │
+ │     ├─ WebSocket: handshake, WS vs TCP game, origins, server_full         │
+ │     ├─ shutdown (+ grace force-close), server_full, accept backoff, stats │
+ │     ├─ every row of the failure matrix (failure_matrix_test.go)           │
+ │     ├─ 100 clients at once → 50 games, wins == losses                     │
+ │     └─ goleak: no goroutine left running after the package's tests        │
+ │                                                                           │
+ │  internal/client      strategy (takes wins, blocks, center, corners),     │
+ │                       10 bots × 3 games against the real server, cancel,  │
+ │                       shutdown, server_full, no server                    │
+ │  cmd/client           run(): 100 clients, flags, exit codes, Ctrl-C       │
+ └───────────────────────────────────────────────────────────────────────────┘
 
- Manual / demo:  make demo-100  →  server + scripts/load.sh 100, watch stats log
+ ┌────────────────────────── web: pnpm check / pnpm e2e ─────────────────────┐
+ │  lib/*.test.ts        protocol parsing (real server lines), board, the    │
+ │                       reducer (sequences from §12), socket (fake socket)  │
+ │  lib/socket.int.test  socket + reducer against the real Go binary         │
+ │  e2e/game.spec.ts     Playwright, real Chromium + Next.js + Go server:    │
+ │                       two people play and play again; person vs Go bot    │
+ │                       with the keyboard; leaving gives the opponent a win │
+ └───────────────────────────────────────────────────────────────────────────┘
+
+ Manual / demo:  make run-server, then make demo-100 (watch the stats log)
 ```
 
 ---
@@ -864,4 +925,4 @@ The design would change in these ways if it had to run on multiple nodes (not im
               messages over pub/sub (or both clients are redirected to the game's node)
 ```
 
-Other likely additions: reconnect with a resume token (keep a seat open for N seconds instead of forfeiting immediately), TLS (`tls.Listen`), a `/metrics` endpoint for Prometheus, ratings and per-player stats, spectators, and a WebSocket gateway for browser clients.
+Other likely additions: reconnect with a resume token (keep a seat open for N seconds instead of forfeiting immediately), TLS (`tls.Listen`, `wss://`), a `/metrics` endpoint for Prometheus, ratings and per-player stats, spectators, and a keep-alive ping so a browser waiting in the queue isn't dropped by the idle timeout.
