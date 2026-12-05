@@ -16,7 +16,7 @@ import (
 //	ann: hello → welcome{player_id:1}
 //	bob: hello → welcome{player_id:2}
 func TestHandshakeWelcome(t *testing.T) {
-	addr := startServer(t, testConfig())
+	addr := startServer(t, testConfig()).addr
 	a, b := dial(t, addr), dial(t, addr)
 
 	idA, idB := a.hello("ann"), b.hello("bob")
@@ -32,7 +32,7 @@ func TestHandshakeWelcome(t *testing.T) {
 //
 //	move{cell:4} as first message → error{handshake_required}, closed
 func TestHandshakeWrongFirstMessage(t *testing.T) {
-	c := dial(t, startServer(t, testConfig()))
+	c := dial(t, startServer(t, testConfig()).addr)
 	c.send(protocol.NewMove(4))
 	c.expectError(protocol.CodeHandshakeRequired)
 	c.expectClosed()
@@ -45,7 +45,7 @@ func TestHandshakeWrongFirstMessage(t *testing.T) {
 //
 //	hello{version:2} → error{bad_version}, closed
 func TestHandshakeBadVersion(t *testing.T) {
-	c := dial(t, startServer(t, testConfig()))
+	c := dial(t, startServer(t, testConfig()).addr)
 	c.send(protocol.Msg{Type: protocol.TypeHello, Name: "ann", Version: 2})
 	c.expectError(protocol.CodeBadVersion)
 	c.expectClosed()
@@ -60,7 +60,7 @@ func TestHandshakeBadVersion(t *testing.T) {
 func TestHandshakeTimeout(t *testing.T) {
 	cfg := testConfig()
 	cfg.HandshakeTimeout = 100 * time.Millisecond
-	c := dial(t, startServer(t, cfg))
+	c := dial(t, startServer(t, cfg).addr)
 
 	start := time.Now()
 	c.expectError(protocol.CodeHandshakeRequired)
@@ -77,7 +77,7 @@ func TestHandshakeTimeout(t *testing.T) {
 //
 //	"hi there\n" → error{bad_message}, closed
 func TestHandshakeBadJSON(t *testing.T) {
-	c := dial(t, startServer(t, testConfig()))
+	c := dial(t, startServer(t, testConfig()).addr)
 	c.sendRaw("hi there\n")
 	c.expectError(protocol.CodeBadMessage)
 	c.expectClosed()
@@ -91,7 +91,7 @@ func TestHandshakeBadJSON(t *testing.T) {
 //	ann, bob connect → both get match_start (one X, one O)
 //	cid connects     → waiting
 func TestMatchmakingOverNetwork(t *testing.T) {
-	addr := startServer(t, testConfig())
+	addr := startServer(t, testConfig()).addr
 	pairUp(t, addr)
 
 	c := dial(t, addr)
@@ -106,7 +106,7 @@ func TestMatchmakingOverNetwork(t *testing.T) {
 //
 //	game 1: ann X, bob O; game 2: ann O, bob X; ...
 func TestRandomMarks(t *testing.T) {
-	addr := startServer(t, testConfig())
+	addr := startServer(t, testConfig()).addr
 	firstIsX := map[bool]bool{}
 	for range 20 {
 		x, o := pairUp(t, addr) // pairUp's first client is always "ann"

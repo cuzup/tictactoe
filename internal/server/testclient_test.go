@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -11,37 +12,73 @@ import (
 	"github.com/cuzup/tiktactoe/internal/protocol"
 )
 
-// startServer runs a real Server on a free local port and returns its
-// address. The server is stopped, and must finish, when the test ends.
+// testServer is a real Server running on a free local port.
+type testServer struct {
+	*Server
+	addr   string
+	cancel context.CancelFunc
+	served chan error // receives Serve's result when it returns
+}
+
+// startServer runs a real Server on a free local port. The server is
+// stopped, and must finish, when the test ends.
 //
 // Example:
 //
-//	addr := startServer(t, testConfig())
-//	c := dial(t, addr)
-func startServer(t *testing.T, cfg Config) string {
+//	ts := startServer(t, testConfig())
+//	c := dial(t, ts.addr)
+func startServer(t *testing.T, cfg Config) *testServer {
+	t.Helper()
+	return startServerLog(t, cfg, slog.New(slog.DiscardHandler))
+}
+
+// startServerLog is startServer with a chosen logger, for tests that check
+// what the server logs.
+//
+// Example:
+//
+//	var buf syncBuffer
+//	ts := startServerLog(t, cfg, slog.New(slog.NewTextHandler(&buf, nil)))
+func startServerLog(t *testing.T, cfg Config, log *slog.Logger) *testServer {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := New(cfg, slog.New(slog.DiscardHandler))
-
 	ctx, cancel := context.WithCancel(context.Background())
-	served := make(chan error, 1)
-	go func() { served <- srv.Serve(ctx, ln) }()
+	ts := &testServer{
+		Server: New(cfg, log),
+		addr:   ln.Addr().String(),
+		cancel: cancel,
+		served: make(chan error, 1),
+	}
+	go func() { ts.served <- ts.Serve(ctx, ln) }()
 
 	t.Cleanup(func() {
-		cancel()
-		select {
-		case err := <-served:
-			if err != nil {
-				t.Errorf("Serve returned %v", err)
-			}
-		case <-time.After(testTimeout):
-			t.Error("server did not stop in time")
+		if err := ts.stop(); err != nil {
+			t.Errorf("stopping server: %v", err)
 		}
 	})
-	return ln.Addr().String()
+	return ts
+}
+
+// stop cancels the server and waits for Serve to return, giving back its
+// error. Calling it again returns nil.
+//
+// Example:
+//
+//	if err := ts.stop(); err != nil { t.Fatal(err) }
+func (ts *testServer) stop() error {
+	ts.cancel()
+	select {
+	case err, ok := <-ts.served:
+		if ok {
+			close(ts.served)
+		}
+		return err
+	case <-time.After(testTimeout):
+		return errors.New("server did not stop in time")
+	}
 }
 
 // testClient is a tiny scripted client for integration tests. It is NOT
