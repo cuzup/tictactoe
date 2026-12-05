@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"net"
 	"testing"
@@ -53,9 +54,7 @@ type testClient struct {
 	msgs chan protocol.Msg // server messages; closed when the connection ends
 }
 
-// dial connects a testClient to addr. A background goroutine decodes
-// everything the server sends into c.msgs. The connection is closed when
-// the test ends.
+// dial connects a testClient to a running server at addr.
 //
 // Example:
 //
@@ -67,6 +66,41 @@ func dial(t *testing.T, addr string) *testClient {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return wrapClient(t, conn)
+}
+
+// pipePlayer creates a started Player with the given ID on one end of an
+// in-memory connection, and a testClient on the other end. Used to test
+// the matchmaker and session without a real server.
+//
+// Example:
+//
+//	p, c := pipePlayer(t, 1)
+//	p.Send(protocol.NewWaiting())
+//	c.expect(protocol.TypeWaiting)
+func pipePlayer(t *testing.T, id uint64) (*Player, *testClient) {
+	t.Helper()
+	serverEnd, clientEnd := net.Pipe()
+	p := newPlayer(id, serverEnd, testConfig())
+	p.Name = fmt.Sprintf("p%d", id)
+	p.start()
+	t.Cleanup(func() {
+		p.Close(nil)
+		p.wait()
+	})
+	return p, wrapClient(t, clientEnd)
+}
+
+// wrapClient turns any connection into a testClient. A background
+// goroutine decodes everything the server sends into c.msgs. The
+// connection is closed when the test ends.
+//
+// Example:
+//
+//	c := wrapClient(t, conn)
+//	c.expect(protocol.TypeWelcome)
+func wrapClient(t *testing.T, conn net.Conn) *testClient {
+	t.Helper()
 	c := &testClient{
 		t:    t,
 		conn: conn,
