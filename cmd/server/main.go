@@ -2,15 +2,19 @@
 // connections, pairs players and referees their games.
 package main
 
-import "fmt"
+import (
+	"log"
 
-// main is the program's entry point. For now it only prints "server";
-// later it will parse flags and start listening for players.
+	"github.com/cuzup/tiktactoe/internal/server"
+)
+
+// main starts the server on port 7777. For now it's the echo server, which
+// sends every message back to its sender.
 //
 // Example:
 //
 //	$ go run ./cmd/server
-//	server
+//	echo server listening on [::]:7777
 func main() {
-	fmt.Println("server")
+	log.Fatal(server.ListenAndEcho(":7777"))
 }
