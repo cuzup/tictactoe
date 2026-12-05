@@ -5,7 +5,7 @@ ADDR    ?= :7777
 CLIENT_ADDR ?= localhost:7777
 GAMES       ?= 3
 
-.PHONY: all build test vet fmt run-server clean demo-1 demo-2 demo-10 demo-100 web-install web-dev web-check web-build
+.PHONY: all build test vet fmt run-server clean demo-1 demo-2 demo-10 demo-100 web-install web-dev web-check web-build web-e2e
 
 all: vet test build
 
@@ -42,6 +42,10 @@ web-check:
 
 web-build:
 	cd web && pnpm build
+
+# Browser tests: starts the Go server and the web app on test ports itself.
+web-e2e:
+	cd web && pnpm e2e
 
 clean:
 	rm -rf $(BIN) web/.next
