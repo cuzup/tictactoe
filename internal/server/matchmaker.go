@@ -176,7 +176,6 @@ func (m *Matchmaker) remove(e *list.Element) *Player {
 func (m *Matchmaker) shutdown() {
 	for m.queue.Len() > 0 {
 		p := m.remove(m.queue.Front()) // clears the hook before Close
-		p.Send(protocol.NewGameOver("", protocol.ReasonShutdown, ""))
-		p.Close(errShutdown)
+		sendShutdown(p, "")
 	}
 }

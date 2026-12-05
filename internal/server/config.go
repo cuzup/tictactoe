@@ -15,6 +15,7 @@ type Config struct {
 	PostGameTimeout  time.Duration // time to send requeue or quit after a game
 	IdleTimeout      time.Duration // max silence from a client before it's dropped
 	WriteTimeout     time.Duration // max time to write one message to a client
+	ShutdownGrace    time.Duration // max wait for clean shutdown before force-closing
 }
 
 // DefaultConfig returns the production settings.
@@ -31,6 +32,7 @@ func DefaultConfig() Config {
 		PostGameTimeout:  60 * time.Second,
 		IdleTimeout:      2 * time.Minute,
 		WriteTimeout:     5 * time.Second,
+		ShutdownGrace:    5 * time.Second,
 	}
 }
 
@@ -50,6 +52,7 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.DurationVar(&c.PostGameTimeout, "post-game-timeout", c.PostGameTimeout, "time to send requeue or quit after a game")
 	fs.DurationVar(&c.IdleTimeout, "idle-timeout", c.IdleTimeout, "drop a client after this long without a message")
 	fs.DurationVar(&c.WriteTimeout, "write-timeout", c.WriteTimeout, "max time to write one message")
+	fs.DurationVar(&c.ShutdownGrace, "shutdown-grace", c.ShutdownGrace, "max wait for a clean shutdown before force-closing connections")
 }
 
 // withDefaults fills every zero setting with its default, so callers only
@@ -70,6 +73,7 @@ func (c Config) withDefaults() Config {
 	setDefault(&c.PostGameTimeout, d.PostGameTimeout)
 	setDefault(&c.IdleTimeout, d.IdleTimeout)
 	setDefault(&c.WriteTimeout, d.WriteTimeout)
+	setDefault(&c.ShutdownGrace, d.ShutdownGrace)
 	return c
 }
 

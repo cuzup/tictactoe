@@ -20,9 +20,16 @@ import (
 // are cut.
 const maxNameLen = 32
 
-// errShutdown is the close reason for players dropped because the server
-// is stopping.
-var errShutdown = errors.New("server shutting down")
+// Shutdown errors.
+var (
+	// errShutdown is the close reason for players dropped because the
+	// server is stopping.
+	errShutdown = errors.New("server shutting down")
+
+	// ErrGraceExceeded is returned by Serve when some connections didn't
+	// finish within ShutdownGrace and had to be force-closed.
+	ErrGraceExceeded = errors.New("shutdown grace period exceeded")
+)
 
 // Server accepts connections, runs the handshake for each one, and hands
 // players to the matchmaker, which starts a session for every pair.
@@ -39,6 +46,9 @@ type Server struct {
 
 	conns    sync.WaitGroup // connection goroutines still running
 	sessions sync.WaitGroup // session goroutines still running
+
+	mu      sync.Mutex
+	players map[uint64]*Player // every live connection, for force-closing
 }
 
 // New creates a server. Zero settings in cfg get their defaults.
@@ -48,7 +58,11 @@ type Server struct {
 //	srv := New(DefaultConfig(), slog.Default())
 //	srv.ListenAndServe(ctx)
 func New(cfg Config, log *slog.Logger) *Server {
-	s := &Server{cfg: cfg.withDefaults(), log: log}
+	s := &Server{
+		cfg:     cfg.withDefaults(),
+		log:     log,
+		players: make(map[uint64]*Player),
+	}
 	s.mm = newMatchmaker(s.startSession)
 	return s
 }
@@ -69,9 +83,13 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 
 // Serve starts the matchmaker, then accepts connections from ln until ctx
 // is cancelled, handling each one in its own goroutine. Cancelling ctx
-// closes ln, which is what unblocks Accept. Serve returns once the
-// matchmaker, every session and every connection has finished. Call it
-// only once per Server.
+// closes ln, which is what unblocks Accept.
+//
+// Shutdown then spreads through the same ctx: the matchmaker, every
+// session and every handshake see ctx.Done(), tell their players
+// game_over{shutdown} and close them. Serve waits for all of that, at most
+// ShutdownGrace, and then force-closes whatever is left. Call it only once
+// per Server.
 //
 // Example:
 //
@@ -79,6 +97,9 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 //	go srv.Serve(ctx, ln)
 //	addr := ln.Addr().String()                // e.g. "127.0.0.1:43127"
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	// Our own cancel, so everything also stops if Accept fails for real.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
 	s.log.Info("listening", "addr", ln.Addr().String())
@@ -98,11 +119,58 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		go s.handle(ctx, conn)
 	}
 
-	<-s.mm.stopped    // no new sessions can start after this
-	s.sessions.Wait() // sessions close their players on ctx.Done
-	s.conns.Wait()    // every connection goroutine has returned
+	s.log.Info("shutting down")
+	cancel()
+	if werr := s.waitAll(); werr != nil && err == nil {
+		err = werr
+	}
 	s.log.Info("stopped")
 	return err
+}
+
+// waitAll waits for the matchmaker, sessions and connections to finish.
+// sync.WaitGroup has no timeout, so the waiting happens in a goroutine
+// that closes a channel, and we select on that channel or a timer.
+//
+// Example:
+//
+//	everything finishes in 20ms          → nil
+//	a client still stuck after the grace → force-close, ErrGraceExceeded
+func (s *Server) waitAll() error {
+	all := make(chan struct{})
+	go func() {
+		<-s.mm.stopped    // no new sessions can start after this
+		s.sessions.Wait() // sessions close their players on ctx.Done
+		s.conns.Wait()    // every connection goroutine has returned
+		close(all)
+	}()
+
+	grace := time.NewTimer(s.cfg.ShutdownGrace)
+	defer grace.Stop()
+	select {
+	case <-all:
+		return nil
+	case <-grace.C:
+		n := s.forceClose()
+		s.log.Warn("shutdown grace exceeded, force-closed connections", "count", n)
+		<-all
+		return ErrGraceExceeded
+	}
+}
+
+// forceClose closes every live socket at once, skipping the polite drain.
+// It returns how many there were.
+//
+// Example:
+//
+//	s.forceClose() // 3: three clients were still connected
+func (s *Server) forceClose() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, p := range s.players {
+		p.conn.Close()
+	}
+	return len(s.players)
 }
 
 // handle runs one connection: wrap it in a Player, do the handshake, then
@@ -118,7 +186,13 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 
 	p := newPlayer(s.nextID.Add(1), conn, s.cfg, s.log)
 	s.conns.Add(1)
+	s.mu.Lock()
+	s.players[p.ID] = p
+	s.mu.Unlock()
 	p.onExit = func() {
+		s.mu.Lock()
+		delete(s.players, p.ID)
+		s.mu.Unlock()
 		s.log.Debug("disconnected", "player", p.ID, "remote", conn.RemoteAddr().String(), "reason", p.Err())
 		s.conns.Done()
 	}
@@ -130,9 +204,19 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	s.log.Info("player joined", "player", p.ID, "name", p.Name)
 
 	if !s.mm.Join(p) { // matchmaker already stopped: server is shutting down
-		p.Send(protocol.NewGameOver("", protocol.ReasonShutdown, ""))
-		p.Close(errShutdown)
+		sendShutdown(p, "")
 	}
+}
+
+// sendShutdown tells a player the server is stopping, then closes it.
+// board is the final board if they were in a game, or "".
+//
+// Example:
+//
+//	sendShutdown(p, "X...O....") // game_over{reason:"shutdown", board}, then EOF
+func sendShutdown(p *Player, board string) {
+	p.Send(protocol.NewGameOver("", protocol.ReasonShutdown, board))
+	p.Close(errShutdown)
 }
 
 // startSession is the matchmaker's "start" function: it picks X and O at

@@ -123,8 +123,9 @@ func (ss *session) run(ctx context.Context) {
 	}
 
 	if ss.stopped {
-		x.Close(errShutdown)
-		o.Close(errShutdown)
+		board := ss.g.Board.String()
+		sendShutdown(x, board)
+		sendShutdown(o, board)
 		return
 	}
 	// Hand-off: from here on this goroutine never reads x.In() or o.In()
@@ -308,6 +309,7 @@ func resultFor(mark, winner game.Mark) protocol.Result {
 //   - a move             → error{game_over}, keep waiting
 //   - anything else      → error{bad_message}, keep waiting
 //   - PostGameTimeout    → closed
+//   - server stopping    → game_over{shutdown}, closed
 //
 // Example:
 //
@@ -321,7 +323,7 @@ func (s *Server) awaitRequeue(ctx context.Context, p *Player) {
 			switch m.Type {
 			case protocol.TypeRequeue:
 				if !s.mm.Join(p) {
-					p.Close(errShutdown)
+					sendShutdown(p, "")
 				}
 				return
 			case protocol.TypeQuit:
@@ -338,7 +340,7 @@ func (s *Server) awaitRequeue(ctx context.Context, p *Player) {
 		case <-p.Done():
 			return
 		case <-ctx.Done():
-			p.Close(errShutdown)
+			sendShutdown(p, "")
 			return
 		}
 	}
