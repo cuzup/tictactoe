@@ -46,21 +46,21 @@ type Server struct {
 // Example:
 //
 //	srv := New(DefaultConfig(), slog.Default())
-//	srv.ListenAndServe(ctx, ":7777")
+//	srv.ListenAndServe(ctx)
 func New(cfg Config, log *slog.Logger) *Server {
 	s := &Server{cfg: cfg.withDefaults(), log: log}
 	s.mm = newMatchmaker(s.startSession)
 	return s
 }
 
-// ListenAndServe opens a TCP listener on addr and serves it until ctx is
-// cancelled.
+// ListenAndServe opens a TCP listener on cfg.Addr and serves it until ctx
+// is cancelled.
 //
 // Example:
 //
-//	err := srv.ListenAndServe(ctx, ":7777") // blocks until ctx is done
-func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
-	ln, err := net.Listen("tcp", addr)
+//	err := srv.ListenAndServe(ctx) // blocks until ctx is done
+func (s *Server) ListenAndServe(ctx context.Context) error {
+	ln, err := net.Listen("tcp", s.cfg.Addr)
 	if err != nil {
 		return err
 	}
@@ -116,10 +116,10 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	defer s.conns.Done()
 
-	p := newPlayer(s.nextID.Add(1), conn, s.cfg)
+	p := newPlayer(s.nextID.Add(1), conn, s.cfg, s.log)
 	s.conns.Add(1)
 	p.onExit = func() {
-		s.log.Debug("disconnected", "player", p.ID, "reason", p.Err())
+		s.log.Debug("disconnected", "player", p.ID, "remote", conn.RemoteAddr().String(), "reason", p.Err())
 		s.conns.Done()
 	}
 	p.start()

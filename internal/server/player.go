@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"log/slog"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -37,6 +38,7 @@ type Player struct {
 	Name string
 
 	cfg  Config
+	log  *slog.Logger
 	conn net.Conn
 	in   chan protocol.Msg // client → server
 	out  chan protocol.Msg // server → client
@@ -53,17 +55,19 @@ type Player struct {
 	onExit  func()        // optional; runs once after both loops return
 }
 
-// newPlayer wraps conn. Call start() to begin reading and writing.
+// newPlayer wraps conn. Call start() to begin reading and writing. Every
+// message in and out is logged at debug level.
 //
 // Example:
 //
-//	p := newPlayer(1, conn, DefaultConfig())
+//	p := newPlayer(1, conn, DefaultConfig(), slog.Default())
 //	p.start()
 //	defer p.Close(nil)
-func newPlayer(id uint64, conn net.Conn, cfg Config) *Player {
+func newPlayer(id uint64, conn net.Conn, cfg Config, log *slog.Logger) *Player {
 	return &Player{
 		ID:     id,
 		cfg:    cfg,
+		log:    log.With("player", id),
 		conn:   conn,
 		in:     make(chan protocol.Msg, inCap),
 		out:    make(chan protocol.Msg, outCap),
@@ -264,12 +268,14 @@ func (p *Player) readLoop() {
 
 		m, err := dec.Decode()
 		if err != nil {
+			p.log.Debug("read failed", "err", err)
 			if errors.Is(err, protocol.ErrBadJSON) || errors.Is(err, protocol.ErrLineTooLong) {
 				p.Send(protocol.NewError(protocol.CodeBadMessage, err.Error()))
 			}
 			p.Close(err)
 			return
 		}
+		p.log.Debug("recv", "type", m.Type)
 
 		select {
 		case p.in <- m:
@@ -298,6 +304,7 @@ func (p *Player) writeLoop() {
 	for {
 		select {
 		case m := <-p.out:
+			p.log.Debug("send", "type", m.Type)
 			_ = p.conn.SetWriteDeadline(time.Now().Add(p.cfg.WriteTimeout))
 			if err := enc.Encode(m); err != nil {
 				p.Close(err)

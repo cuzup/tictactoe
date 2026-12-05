@@ -1,6 +1,8 @@
 package server
 
 import (
+	"flag"
+	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -140,6 +142,60 @@ func TestCleanName(t *testing.T) {
 	for _, tt := range tests {
 		if got := cleanName(tt.in, 7); got != tt.want {
 			t.Errorf("cleanName(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+// TestRegisterFlags checks flags write into the Config and that settings
+// not on the command line keep their defaults.
+//
+// Example:
+//
+//	-turn-timeout 5s -addr :9000 → TurnTimeout 5s, Addr ":9000", rest default
+func TestRegisterFlags(t *testing.T) {
+	cfg := DefaultConfig()
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	cfg.RegisterFlags(fs)
+	if err := fs.Parse([]string{"-turn-timeout", "5s", "-addr", ":9000"}); err != nil {
+		t.Fatal(err)
+	}
+	want := DefaultConfig()
+	want.TurnTimeout = 5 * time.Second
+	want.Addr = ":9000"
+	if cfg != want {
+		t.Fatalf("cfg = %+v\nwant  %+v", cfg, want)
+	}
+}
+
+// TestWithDefaults checks zero settings are filled in and set ones kept.
+//
+// Example:
+//
+//	Config{TurnTimeout: 1s}.withDefaults() → TurnTimeout 1s, Addr ":7777", ...
+func TestWithDefaults(t *testing.T) {
+	got := Config{TurnTimeout: time.Second}.withDefaults()
+	want := DefaultConfig()
+	want.TurnTimeout = time.Second
+	if got != want {
+		t.Fatalf("withDefaults = %+v\nwant %+v", got, want)
+	}
+}
+
+// TestGameLogLine checks the server writes one summary line per game.
+//
+// Example:
+//
+//	msg="game over" game=1 x=... o=... winner=X reason=line moves=5
+func TestGameLogLine(t *testing.T) {
+	var buf syncBuffer
+	addr := startServerLog(t, testConfig(), slog.New(slog.NewTextHandler(&buf, nil))).addr
+	x, o := startGame(t, addr)
+	finishQuickGame(t, x, o)
+
+	waitFor(t, func() bool { return strings.Contains(buf.String(), `msg="game over"`) })
+	for _, want := range []string{"game=1", "winner=X", "reason=line", "moves=5", "x=" + x.name, "o=" + o.name} {
+		if !strings.Contains(buf.String(), want) {
+			t.Errorf("log has no %q:\n%s", want, buf.String())
 		}
 	}
 }

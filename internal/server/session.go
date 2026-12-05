@@ -27,6 +27,10 @@ type session struct {
 	timer   *time.Timer // fires if the current player takes too long
 	over    bool
 	stopped bool // the server is shutting down
+
+	started time.Time
+	winner  game.Mark       // Empty for a draw or no result
+	reason  protocol.Reason // why it ended
 }
 
 // runSession plays one game between x and o, start to finish.
@@ -40,8 +44,31 @@ func (s *Server) runSession(ctx context.Context, x, o *Player) {
 		id:      s.nextGame.Add(1),
 		players: [2]*Player{x, o},
 		g:       game.New(),
+		started: time.Now(),
 	}
 	ss.run(ctx)
+	ss.logResult()
+}
+
+// logResult writes the one summary line for a finished game.
+//
+// Example log line:
+//
+//	level=INFO msg="game over" game=3 x=ann o=bob winner=X reason=line moves=5 duration=4.2s
+func (ss *session) logResult() {
+	winner := "none"
+	if ss.winner != game.Empty {
+		winner = ss.winner.String()
+	}
+	ss.srv.log.Info("game over",
+		"game", ss.id,
+		"x", ss.players[0].Name,
+		"o", ss.players[1].Name,
+		"winner", winner,
+		"reason", ss.reason,
+		"moves", ss.g.Moves,
+		"duration", time.Since(ss.started).Round(time.Millisecond),
+	)
 }
 
 // player returns who plays mark m.
@@ -91,6 +118,7 @@ func (ss *session) run(ctx context.Context) {
 		case <-ctx.Done():
 			ss.over = true
 			ss.stopped = true
+			ss.reason = protocol.ReasonShutdown
 		}
 	}
 
@@ -248,6 +276,7 @@ func (ss *session) broadcastState(lastMove *int) {
 //	// O gets game_over{result:"lose", reason:"line", board}
 func (ss *session) finish(winner game.Mark, reason protocol.Reason) {
 	ss.over = true
+	ss.winner, ss.reason = winner, reason
 	board := ss.g.Board.String()
 	for _, mark := range []game.Mark{game.X, game.O} {
 		ss.player(mark).Send(protocol.NewGameOver(resultFor(mark, winner), reason, board))

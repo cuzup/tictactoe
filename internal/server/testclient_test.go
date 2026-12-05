@@ -1,16 +1,50 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"log/slog"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/cuzup/tiktactoe/internal/protocol"
 )
+
+// discardLog is a logger that throws everything away, so tests stay quiet.
+var discardLog = slog.New(slog.DiscardHandler)
+
+// syncBuffer is a bytes.Buffer safe to write from the server's goroutines
+// while the test reads it, for checking log output.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+// Write appends p under the lock (slog handlers call it).
+//
+// Example:
+//
+//	log := slog.New(slog.NewTextHandler(&buf, nil))
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+// String returns everything written so far.
+//
+// Example:
+//
+//	strings.Contains(buf.String(), "game over")
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 // testServer is a real Server running on a free local port.
 type testServer struct {
@@ -29,7 +63,7 @@ type testServer struct {
 //	c := dial(t, ts.addr)
 func startServer(t *testing.T, cfg Config) *testServer {
 	t.Helper()
-	return startServerLog(t, cfg, slog.New(slog.DiscardHandler))
+	return startServerLog(t, cfg, discardLog)
 }
 
 // startServerLog is startServer with a chosen logger, for tests that check
@@ -119,7 +153,7 @@ func dial(t *testing.T, addr string) *testClient {
 func pipePlayer(t *testing.T, id uint64) (*Player, *testClient) {
 	t.Helper()
 	serverEnd, clientEnd := net.Pipe()
-	p := newPlayer(id, serverEnd, testConfig())
+	p := newPlayer(id, serverEnd, testConfig(), discardLog)
 	p.Name = fmt.Sprintf("p%d", id)
 	p.start()
 	t.Cleanup(func() {

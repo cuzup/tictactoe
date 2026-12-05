@@ -40,7 +40,7 @@ func testConfig() Config {
 func newPipePlayer(t *testing.T, cfg Config) (*Player, net.Conn) {
 	t.Helper()
 	serverEnd, clientEnd := net.Pipe()
-	p := newPlayer(1, serverEnd, cfg)
+	p := newPlayer(1, serverEnd, cfg, discardLog)
 	p.start()
 	t.Cleanup(func() {
 		clientEnd.Close()

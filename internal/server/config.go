@@ -1,10 +1,15 @@
 package server
 
-import "time"
+import (
+	"flag"
+	"time"
+)
 
 // Config holds every server setting. Tests pass short timeouts so they run
 // fast; the real server fills it from command-line flags.
 type Config struct {
+	Addr string // where to listen, e.g. ":7777"
+
 	HandshakeTimeout time.Duration // time a new client has to send hello
 	TurnTimeout      time.Duration // time a player has to make a valid move
 	PostGameTimeout  time.Duration // time to send requeue or quit after a game
@@ -20,12 +25,31 @@ type Config struct {
 //	cfg.IdleTimeout // 2m0s
 func DefaultConfig() Config {
 	return Config{
+		Addr:             ":7777",
 		HandshakeTimeout: 10 * time.Second,
 		TurnTimeout:      30 * time.Second,
 		PostGameTimeout:  60 * time.Second,
 		IdleTimeout:      2 * time.Minute,
 		WriteTimeout:     5 * time.Second,
 	}
+}
+
+// RegisterFlags adds one command-line flag per setting to fs. The current
+// values of c become the flag defaults, and parsing fs writes straight
+// into c.
+//
+// Example:
+//
+//	cfg := DefaultConfig()
+//	cfg.RegisterFlags(flag.CommandLine)
+//	flag.Parse() // "-turn-timeout 5s" → cfg.TurnTimeout == 5s
+func (c *Config) RegisterFlags(fs *flag.FlagSet) {
+	fs.StringVar(&c.Addr, "addr", c.Addr, "listen address")
+	fs.DurationVar(&c.HandshakeTimeout, "handshake-timeout", c.HandshakeTimeout, "time a new client has to send hello")
+	fs.DurationVar(&c.TurnTimeout, "turn-timeout", c.TurnTimeout, "time a player has to move")
+	fs.DurationVar(&c.PostGameTimeout, "post-game-timeout", c.PostGameTimeout, "time to send requeue or quit after a game")
+	fs.DurationVar(&c.IdleTimeout, "idle-timeout", c.IdleTimeout, "drop a client after this long without a message")
+	fs.DurationVar(&c.WriteTimeout, "write-timeout", c.WriteTimeout, "max time to write one message")
 }
 
 // withDefaults fills every zero setting with its default, so callers only
@@ -35,23 +59,28 @@ func DefaultConfig() Config {
 // Example:
 //
 //	Config{WriteTimeout: time.Second}.withDefaults()
-//	// → WriteTimeout 1s, IdleTimeout 2m, HandshakeTimeout 10s
+//	// → WriteTimeout 1s, IdleTimeout 2m, HandshakeTimeout 10s, ...
 func (c Config) withDefaults() Config {
 	d := DefaultConfig()
-	if c.HandshakeTimeout <= 0 {
-		c.HandshakeTimeout = d.HandshakeTimeout
+	if c.Addr == "" {
+		c.Addr = d.Addr
 	}
-	if c.TurnTimeout <= 0 {
-		c.TurnTimeout = d.TurnTimeout
-	}
-	if c.PostGameTimeout <= 0 {
-		c.PostGameTimeout = d.PostGameTimeout
-	}
-	if c.IdleTimeout <= 0 {
-		c.IdleTimeout = d.IdleTimeout
-	}
-	if c.WriteTimeout <= 0 {
-		c.WriteTimeout = d.WriteTimeout
-	}
+	setDefault(&c.HandshakeTimeout, d.HandshakeTimeout)
+	setDefault(&c.TurnTimeout, d.TurnTimeout)
+	setDefault(&c.PostGameTimeout, d.PostGameTimeout)
+	setDefault(&c.IdleTimeout, d.IdleTimeout)
+	setDefault(&c.WriteTimeout, d.WriteTimeout)
 	return c
+}
+
+// setDefault replaces *v with def when *v is zero or negative.
+//
+// Example:
+//
+//	d := time.Duration(0)
+//	setDefault(&d, time.Second) // d == 1s
+func setDefault(v *time.Duration, def time.Duration) {
+	if *v <= 0 {
+		*v = def
+	}
 }
