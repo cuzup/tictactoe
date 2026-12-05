@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
 	"net"
 	"strings"
 	"sync"
@@ -23,13 +24,17 @@ const maxNameLen = 32
 // is stopping.
 var errShutdown = errors.New("server shutting down")
 
-// Server accepts connections and runs the handshake for each one.
+// Server accepts connections, runs the handshake for each one, and hands
+// players to the matchmaker, which starts a session for every pair.
 type Server struct {
 	cfg Config
 	log *slog.Logger
+	mm  *Matchmaker
 
-	nextID atomic.Uint64  // player IDs: 1, 2, 3, ...
-	conns  sync.WaitGroup // connection goroutines still running
+	nextID   atomic.Uint64  // player IDs: 1, 2, 3, ...
+	nextGame atomic.Uint64  // game IDs: 1, 2, 3, ...
+	conns    sync.WaitGroup // connection goroutines still running
+	sessions sync.WaitGroup // session goroutines still running
 }
 
 // New creates a server. Zero settings in cfg get their defaults.
@@ -39,7 +44,9 @@ type Server struct {
 //	srv := New(DefaultConfig(), slog.Default())
 //	srv.ListenAndServe(ctx, ":7777")
 func New(cfg Config, log *slog.Logger) *Server {
-	return &Server{cfg: cfg.withDefaults(), log: log}
+	s := &Server{cfg: cfg.withDefaults(), log: log}
+	s.mm = newMatchmaker(s.startSession)
+	return s
 }
 
 // ListenAndServe opens a TCP listener on addr and serves it until ctx is
@@ -56,9 +63,11 @@ func (s *Server) ListenAndServe(ctx context.Context, addr string) error {
 	return s.Serve(ctx, ln)
 }
 
-// Serve accepts connections from ln until ctx is cancelled, handling each
-// one in its own goroutine. Cancelling ctx closes ln, which is what
-// unblocks Accept. Serve returns once every connection has finished.
+// Serve starts the matchmaker, then accepts connections from ln until ctx
+// is cancelled, handling each one in its own goroutine. Cancelling ctx
+// closes ln, which is what unblocks Accept. Serve returns once the
+// matchmaker, every session and every connection has finished. Call it
+// only once per Server.
 //
 // Example:
 //
@@ -69,6 +78,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
 	s.log.Info("listening", "addr", ln.Addr().String())
+	go s.mm.Run(ctx)
 
 	var err error
 	for {
@@ -84,13 +94,16 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		go s.handle(ctx, conn)
 	}
 
-	s.conns.Wait()
+	<-s.mm.stopped    // no new sessions can start after this
+	s.sessions.Wait() // sessions close their players on ctx.Done
+	s.conns.Wait()    // every connection goroutine has returned
 	s.log.Info("stopped")
 	return err
 }
 
 // handle runs one connection: wrap it in a Player, do the handshake, then
-// (for now) keep it open until the client leaves or the server stops.
+// hand the player to the matchmaker. From then on the matchmaker (and
+// later a session) owns it, and handle's goroutine ends.
 //
 // Example:
 //
@@ -112,12 +125,27 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	}
 	s.log.Info("player joined", "player", p.ID, "name", p.Name)
 
-	// Placeholder until the matchmaker exists: just hold the connection.
-	select {
-	case <-p.Done():
-	case <-ctx.Done():
+	if !s.mm.Join(p) { // matchmaker already stopped: server is shutting down
+		p.Send(protocol.NewGameOver("", protocol.ReasonShutdown, ""))
 		p.Close(errShutdown)
 	}
+}
+
+// startSession is the matchmaker's "start" function: it picks X and O at
+// random and runs the game in its own goroutine.
+//
+// Example:
+//
+//	s.startSession(ctx, ann, bob) // ann is X half the time, O the other half
+func (s *Server) startSession(ctx context.Context, a, b *Player) {
+	if rand.IntN(2) == 0 {
+		a, b = b, a
+	}
+	s.sessions.Add(1)
+	go func() {
+		defer s.sessions.Done()
+		s.runSession(ctx, a, b)
+	}()
 }
 
 // handshake waits for the client's first message, which must be a hello

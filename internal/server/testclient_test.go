@@ -49,6 +49,7 @@ func startServer(t *testing.T, cfg Config) string {
 // says and lets the test check each message the server sends back.
 type testClient struct {
 	t    *testing.T
+	name string // set by hello
 	conn net.Conn
 	enc  *protocol.Encoder
 	msgs chan protocol.Msg // server messages; closed when the connection ends
@@ -226,8 +227,43 @@ func (c *testClient) expectClosed() {
 //	id := c.hello("ann") // id == 1 for the first client
 func (c *testClient) hello(name string) uint64 {
 	c.t.Helper()
+	c.name = name
 	c.send(protocol.NewHello(name))
 	return c.expect(protocol.TypeWelcome).PlayerID
+}
+
+// pairUp connects two clients and waits until they're matched. It
+// returns them as (X, O), whichever way the server chose.
+//
+// Example:
+//
+//	x, o := pairUp(t, addr) // x got match_start{you:"X"}, o got {you:"O"}
+func pairUp(t *testing.T, addr string) (x, o *testClient) {
+	t.Helper()
+	a := dial(t, addr)
+	a.hello("ann")
+	a.expect(protocol.TypeWaiting)
+
+	b := dial(t, addr)
+	b.hello("bob")
+
+	msA := a.expect(protocol.TypeMatchStart)
+	msB := b.expect(protocol.TypeMatchStart)
+	if msA.GameID == 0 || msA.GameID != msB.GameID {
+		t.Fatalf("game IDs %d and %d, want the same non-zero ID", msA.GameID, msB.GameID)
+	}
+	if msA.Opponent != "bob" || msB.Opponent != "ann" {
+		t.Fatalf("opponents %q and %q, want bob and ann", msA.Opponent, msB.Opponent)
+	}
+	switch {
+	case msA.You == "X" && msB.You == "O":
+		return a, b
+	case msA.You == "O" && msB.You == "X":
+		return b, a
+	default:
+		t.Fatalf("marks %q and %q, want one X and one O", msA.You, msB.You)
+		return nil, nil
+	}
 }
 
 // close hangs up, like a client being killed.

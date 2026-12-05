@@ -83,6 +83,42 @@ func TestHandshakeBadJSON(t *testing.T) {
 	c.expectClosed()
 }
 
+// TestMatchmakingOverNetwork checks the whole path from connect to
+// match_start with real TCP clients, and that a third player waits.
+//
+// Example:
+//
+//	ann, bob connect → both get match_start (one X, one O)
+//	cid connects     → waiting
+func TestMatchmakingOverNetwork(t *testing.T) {
+	addr := startServer(t, testConfig())
+	pairUp(t, addr)
+
+	c := dial(t, addr)
+	c.hello("cid")
+	c.expect(protocol.TypeWaiting)
+}
+
+// TestRandomMarks checks that X isn't always given to the player who
+// waited: over 20 games, both arrangements should show up.
+//
+// Example:
+//
+//	game 1: ann X, bob O; game 2: ann O, bob X; ...
+func TestRandomMarks(t *testing.T) {
+	addr := startServer(t, testConfig())
+	firstIsX := map[bool]bool{}
+	for range 20 {
+		x, o := pairUp(t, addr) // pairUp's first client is always "ann"
+		firstIsX[x.name == "ann"] = true
+		x.close()
+		o.close()
+	}
+	if len(firstIsX) != 2 {
+		t.Fatalf("over 20 games the waiting player was always X=%v", firstIsX)
+	}
+}
+
 // TestCleanName checks how client-chosen names are tidied up.
 //
 // Example:
