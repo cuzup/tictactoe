@@ -16,6 +16,9 @@ type Config struct {
 	IdleTimeout      time.Duration // max silence from a client before it's dropped
 	WriteTimeout     time.Duration // max time to write one message to a client
 	ShutdownGrace    time.Duration // max wait for clean shutdown before force-closing
+
+	MaxConns      int           // connections allowed at once; more get server_full
+	StatsInterval time.Duration // how often to log counters; 0 turns it off
 }
 
 // DefaultConfig returns the production settings.
@@ -33,6 +36,8 @@ func DefaultConfig() Config {
 		IdleTimeout:      2 * time.Minute,
 		WriteTimeout:     5 * time.Second,
 		ShutdownGrace:    5 * time.Second,
+		MaxConns:         10000,
+		StatsInterval:    10 * time.Second,
 	}
 }
 
@@ -53,11 +58,13 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 	fs.DurationVar(&c.IdleTimeout, "idle-timeout", c.IdleTimeout, "drop a client after this long without a message")
 	fs.DurationVar(&c.WriteTimeout, "write-timeout", c.WriteTimeout, "max time to write one message")
 	fs.DurationVar(&c.ShutdownGrace, "shutdown-grace", c.ShutdownGrace, "max wait for a clean shutdown before force-closing connections")
+	fs.IntVar(&c.MaxConns, "max-conns", c.MaxConns, "max connections at once; extra clients get server_full")
+	fs.DurationVar(&c.StatsInterval, "stats-interval", c.StatsInterval, "how often to log stats (0 = off)")
 }
 
 // withDefaults fills every zero setting with its default, so callers only
 // set what they care about. A zero timeout would otherwise mean "expire
-// immediately".
+// immediately". StatsInterval is left alone: 0 there means "off".
 //
 // Example:
 //
@@ -74,6 +81,9 @@ func (c Config) withDefaults() Config {
 	setDefault(&c.IdleTimeout, d.IdleTimeout)
 	setDefault(&c.WriteTimeout, d.WriteTimeout)
 	setDefault(&c.ShutdownGrace, d.ShutdownGrace)
+	if c.MaxConns <= 0 {
+		c.MaxConns = d.MaxConns
+	}
 	return c
 }
 

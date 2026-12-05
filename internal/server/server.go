@@ -20,6 +20,12 @@ import (
 // are cut.
 const maxNameLen = 32
 
+// Accept retry delays: start small, double after each failure, cap at max.
+const (
+	minAcceptBackoff = 5 * time.Millisecond
+	maxAcceptBackoff = time.Second
+)
+
 // Shutdown errors.
 var (
 	// errShutdown is the close reason for players dropped because the
@@ -41,6 +47,7 @@ type Server struct {
 	nextID   atomic.Uint64 // player IDs: 1, 2, 3, ...
 	nextGame atomic.Uint64 // game IDs: 1, 2, 3, ...
 
+	connected   atomic.Int64 // live connections (counted against MaxConns)
 	gamesActive atomic.Int64 // games being played right now
 	gamesTotal  atomic.Int64 // games started since the server began
 
@@ -105,16 +112,43 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	s.log.Info("listening", "addr", ln.Addr().String())
 	go s.mm.Run(ctx)
 
+	statsDone := make(chan struct{})
+	go func() {
+		defer close(statsDone)
+		s.logStats(ctx)
+	}()
+	defer func() { <-statsDone }()
+
 	var err error
+	var backoff time.Duration
 	for {
 		var conn net.Conn
 		conn, err = ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				err = nil // we closed the listener ourselves: normal shutdown
+				break
 			}
-			break
+			if errors.Is(err, net.ErrClosed) {
+				break // someone else closed it: give up and report it
+			}
+			// Probably temporary (e.g. too many open files): wait, retry.
+			backoff = nextBackoff(backoff)
+			s.log.Warn("accept failed, retrying", "err", err, "retry_in", backoff)
+			select {
+			case <-time.After(backoff):
+			case <-ctx.Done():
+			}
+			continue
 		}
+		backoff = 0
+
+		if s.connected.Load() >= int64(s.cfg.MaxConns) {
+			s.conns.Add(1)
+			go s.rejectFull(conn)
+			continue
+		}
+		s.connected.Add(1)
 		s.conns.Add(1)
 		go s.handle(ctx, conn)
 	}
@@ -193,6 +227,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		s.mu.Lock()
 		delete(s.players, p.ID)
 		s.mu.Unlock()
+		s.connected.Add(-1)
 		s.log.Debug("disconnected", "player", p.ID, "remote", conn.RemoteAddr().String(), "reason", p.Err())
 		s.conns.Done()
 	}
@@ -237,6 +272,85 @@ func (s *Server) startSession(ctx context.Context, a, b *Player) {
 		defer s.gamesActive.Add(-1)
 		s.runSession(ctx, a, b)
 	}()
+}
+
+// nextBackoff doubles the accept retry delay, starting at
+// minAcceptBackoff and never going over maxAcceptBackoff.
+//
+// Example:
+//
+//	nextBackoff(0)           // 5ms
+//	nextBackoff(5ms)         // 10ms
+//	nextBackoff(800ms)       // 1s (capped)
+func nextBackoff(d time.Duration) time.Duration {
+	if d <= 0 {
+		return minAcceptBackoff
+	}
+	return min(2*d, maxAcceptBackoff)
+}
+
+// rejectFull tells a client the server is at MaxConns and hangs up. It
+// runs in its own goroutine so a slow client can't hold up Accept.
+//
+// Example:
+//
+//	MaxConns 2, third client connects → {"type":"error","code":"server_full",...}, EOF
+func (s *Server) rejectFull(conn net.Conn) {
+	defer s.conns.Done()
+	defer conn.Close()
+	s.log.Warn("server full, rejecting", "remote", conn.RemoteAddr().String(), "max_conns", s.cfg.MaxConns)
+	_ = conn.SetWriteDeadline(time.Now().Add(s.cfg.WriteTimeout))
+	_ = protocol.NewEncoder(conn).Encode(protocol.NewError(protocol.CodeServerFull, "server is full, try again later"))
+}
+
+// Stats is a snapshot of the server's counters.
+type Stats struct {
+	Connected   int64 // live connections
+	Waiting     int64 // players queued for an opponent
+	GamesActive int64 // games in progress
+	GamesTotal  int64 // games started since the server began
+}
+
+// Stats reads the current counters. Safe from any goroutine.
+//
+// Example:
+//
+//	srv.Stats() // {Connected:3 Waiting:1 GamesActive:1 GamesTotal:4}
+func (s *Server) Stats() Stats {
+	return Stats{
+		Connected:   s.connected.Load(),
+		Waiting:     int64(s.mm.Waiting()),
+		GamesActive: s.gamesActive.Load(),
+		GamesTotal:  s.gamesTotal.Load(),
+	}
+}
+
+// logStats logs the counters every StatsInterval until ctx is cancelled.
+// It does nothing if StatsInterval is 0.
+//
+// Example log line:
+//
+//	level=INFO msg=stats connected=100 waiting=0 games_active=50 games_total=120
+func (s *Server) logStats(ctx context.Context) {
+	if s.cfg.StatsInterval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(s.cfg.StatsInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			st := s.Stats()
+			s.log.Info("stats",
+				"connected", st.Connected,
+				"waiting", st.Waiting,
+				"games_active", st.GamesActive,
+				"games_total", st.GamesTotal,
+			)
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 // handshake waits for the client's first message, which must be a hello

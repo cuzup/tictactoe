@@ -1,9 +1,14 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"log/slog"
+	"net"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -176,6 +181,7 @@ func TestWithDefaults(t *testing.T) {
 	got := Config{TurnTimeout: time.Second}.withDefaults()
 	want := DefaultConfig()
 	want.TurnTimeout = time.Second
+	want.StatsInterval = 0 // 0 means "off", so it's not replaced
 	if got != want {
 		t.Fatalf("withDefaults = %+v\nwant %+v", got, want)
 	}
@@ -198,4 +204,124 @@ func TestGameLogLine(t *testing.T) {
 			t.Errorf("log has no %q:\n%s", want, buf.String())
 		}
 	}
+}
+
+// TestServerFull checks connections over MaxConns are turned away, and
+// that a slot frees up when someone leaves.
+//
+// Example:
+//
+//	MaxConns 2: ann, bob connect; cid → error{server_full}, closed
+//	ann leaves; dan connects fine
+func TestServerFull(t *testing.T) {
+	cfg := testConfig()
+	cfg.MaxConns = 2
+	ts := startServer(t, cfg)
+
+	a := dial(t, ts.addr)
+	a.hello("ann")
+	b := dial(t, ts.addr)
+	b.hello("bob")
+
+	c := dial(t, ts.addr)
+	c.expectError(protocol.CodeServerFull)
+	c.expectClosed()
+
+	a.close()
+	waitFor(t, func() bool { return ts.Stats().Connected < 2 })
+	d := dial(t, ts.addr)
+	d.hello("dan")
+}
+
+// TestNextBackoff checks the accept retry delays double up to a cap.
+//
+// Example:
+//
+//	0 → 5ms → 10ms → ... → 1s → 1s
+func TestNextBackoff(t *testing.T) {
+	d := time.Duration(0)
+	var got []time.Duration
+	for range 10 {
+		d = nextBackoff(d)
+		got = append(got, d)
+	}
+	ms := time.Millisecond
+	want := []time.Duration{5 * ms, 10 * ms, 20 * ms, 40 * ms, 80 * ms, 160 * ms, 320 * ms, 640 * ms, time.Second, time.Second}
+	if !slices.Equal(got, want) {
+		t.Fatalf("delays = %v, want %v", got, want)
+	}
+}
+
+// flakyListener fails its first `fails` Accept calls, like a server that
+// briefly ran out of file descriptors, then works normally.
+type flakyListener struct {
+	*pipeListener
+	fails atomic.Int32
+}
+
+// Accept fails while fails > 0, then behaves like pipeListener.Accept.
+//
+// Example:
+//
+//	ln.fails.Store(3) // Accept fails 3 times, then works
+func (l *flakyListener) Accept() (net.Conn, error) {
+	if l.fails.Add(-1) >= 0 {
+		return nil, errors.New("accept: too many open files")
+	}
+	return l.pipeListener.Accept()
+}
+
+// TestAcceptBackoff checks the server survives Accept errors: it logs
+// each one, waits, retries, and then serves clients normally.
+//
+// Example:
+//
+//	Accept fails 3 times → 3 "accept failed" log lines, then hello → welcome
+func TestAcceptBackoff(t *testing.T) {
+	var buf syncBuffer
+	srv := New(testConfig(), slog.New(slog.NewTextHandler(&buf, nil)))
+	ln := &flakyListener{pipeListener: newPipeListener()}
+	ln.fails.Store(3)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan error, 1)
+	go func() { served <- srv.Serve(ctx, ln) }()
+	defer func() {
+		cancel()
+		if err := <-served; err != nil {
+			t.Errorf("Serve returned %v", err)
+		}
+	}()
+
+	c := wrapClient(t, ln.dial())
+	c.hello("ann")
+	if n := strings.Count(buf.String(), "accept failed"); n != 3 {
+		t.Fatalf("logged %d accept failures, want 3:\n%s", n, buf.String())
+	}
+}
+
+// TestStats checks the counters with one game running and one player
+// waiting, and that the periodic stats line is logged.
+//
+// Example:
+//
+//	ann vs bob playing, cid waiting → {Connected:3 Waiting:1 GamesActive:1 GamesTotal:1}
+func TestStats(t *testing.T) {
+	var buf syncBuffer
+	cfg := testConfig()
+	cfg.StatsInterval = 20 * time.Millisecond
+	ts := startServerLog(t, cfg, slog.New(slog.NewTextHandler(&buf, nil)))
+
+	startGame(t, ts.addr)
+	c := dial(t, ts.addr)
+	c.hello("cid")
+	c.expect(protocol.TypeWaiting)
+
+	// The matchmaker sends "waiting" just before it updates its counter,
+	// so give the counters a moment to settle instead of reading once.
+	want := Stats{Connected: 3, Waiting: 1, GamesActive: 1, GamesTotal: 1}
+	waitFor(t, func() bool { return ts.Stats() == want })
+	waitFor(t, func() bool {
+		return strings.Contains(buf.String(), "msg=stats connected=3 waiting=1 games_active=1 games_total=1")
+	})
 }
