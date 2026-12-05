@@ -7,6 +7,7 @@ import "time"
 type Config struct {
 	HandshakeTimeout time.Duration // time a new client has to send hello
 	TurnTimeout      time.Duration // time a player has to make a valid move
+	PostGameTimeout  time.Duration // time to send requeue or quit after a game
 	IdleTimeout      time.Duration // max silence from a client before it's dropped
 	WriteTimeout     time.Duration // max time to write one message to a client
 }
@@ -21,6 +22,7 @@ func DefaultConfig() Config {
 	return Config{
 		HandshakeTimeout: 10 * time.Second,
 		TurnTimeout:      30 * time.Second,
+		PostGameTimeout:  60 * time.Second,
 		IdleTimeout:      2 * time.Minute,
 		WriteTimeout:     5 * time.Second,
 	}
@@ -41,6 +43,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.TurnTimeout <= 0 {
 		c.TurnTimeout = d.TurnTimeout
+	}
+	if c.PostGameTimeout <= 0 {
+		c.PostGameTimeout = d.PostGameTimeout
 	}
 	if c.IdleTimeout <= 0 {
 		c.IdleTimeout = d.IdleTimeout

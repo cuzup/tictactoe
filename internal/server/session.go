@@ -12,8 +12,8 @@ import (
 
 // Close reasons used by sessions.
 var (
-	errSessionOver = errors.New("session over")
-	errQuit        = errors.New("client quit")
+	errQuit            = errors.New("client quit")
+	errPostGameTimeout = errors.New("no requeue or quit after the game")
 )
 
 // session is one game between two players. Its goroutine is the only one
@@ -26,6 +26,7 @@ type session struct {
 	g       game.Game
 	timer   *time.Timer // fires if the current player takes too long
 	over    bool
+	stopped bool // the server is shutting down
 }
 
 // runSession plays one game between x and o, start to finish.
@@ -54,7 +55,8 @@ func (ss *session) player(m game.Mark) *Player {
 }
 
 // run announces the match, then loops: wait for the player whose turn it
-// is, apply their move, tell both players, until the game ends.
+// is, apply their move, tell both players, until the game ends. Then each
+// player still connected is handed to its own post-game waiter.
 //
 // Example (what each client sees):
 //
@@ -88,11 +90,26 @@ func (ss *session) run(ctx context.Context) {
 			ss.finish(ss.g.Turn.Other(), protocol.ReasonTimeout)
 		case <-ctx.Done():
 			ss.over = true
+			ss.stopped = true
 		}
 	}
 
-	x.Close(errSessionOver)
-	o.Close(errSessionOver)
+	if ss.stopped {
+		x.Close(errShutdown)
+		o.Close(errShutdown)
+		return
+	}
+	// Hand-off: from here on this goroutine never reads x.In() or o.In()
+	// again; each waiter becomes the only reader of its player.
+	for _, p := range ss.players {
+		if p.alive() {
+			ss.srv.sessions.Add(1)
+			go func() {
+				defer ss.srv.sessions.Done()
+				ss.srv.awaitRequeue(ctx, p)
+			}()
+		}
+	}
 }
 
 // fromCurrent handles a message from the player whose turn it is. A bad
@@ -252,5 +269,48 @@ func resultFor(mark, winner game.Mark) protocol.Result {
 		return protocol.ResultWin
 	default:
 		return protocol.ResultLose
+	}
+}
+
+// awaitRequeue owns a player after a game ends, until it decides to play
+// again or leave:
+//   - requeue            → back to the matchmaker for a new opponent
+//   - quit               → closed
+//   - a move             → error{game_over}, keep waiting
+//   - anything else      → error{bad_message}, keep waiting
+//   - PostGameTimeout    → closed
+//
+// Example:
+//
+//	game_over arrives, client sends requeue → client gets waiting (or match_start)
+func (s *Server) awaitRequeue(ctx context.Context, p *Player) {
+	timer := time.NewTimer(s.cfg.PostGameTimeout)
+	defer timer.Stop()
+	for {
+		select {
+		case m := <-p.In():
+			switch m.Type {
+			case protocol.TypeRequeue:
+				if !s.mm.Join(p) {
+					p.Close(errShutdown)
+				}
+				return
+			case protocol.TypeQuit:
+				p.Close(errQuit)
+				return
+			case protocol.TypeMove:
+				p.Send(protocol.NewError(protocol.CodeGameOver, "the game is over: send requeue or quit"))
+			default:
+				p.Send(protocol.NewError(protocol.CodeBadMessage, fmt.Sprintf("%q not allowed after a game: send requeue or quit", m.Type)))
+			}
+		case <-timer.C:
+			p.Close(errPostGameTimeout)
+			return
+		case <-p.Done():
+			return
+		case <-ctx.Done():
+			p.Close(errShutdown)
+			return
+		}
 	}
 }

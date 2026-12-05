@@ -292,3 +292,95 @@ func TestSessionTimerResetsOnValidMove(t *testing.T) {
 		o.expect(protocol.TypeState)
 	}
 }
+
+// finishQuickGame plays X:0 O:3 X:1 O:4 X:2 (X wins) and reads both
+// game_over messages.
+//
+// Example:
+//
+//	x, o := startGame(t, addr)
+//	finishQuickGame(t, x, o) // both now in the post-game stage
+func finishQuickGame(t *testing.T, x, o *testClient) {
+	t.Helper()
+	play(t, x, o, 0, 3, 1, 4, 2)
+	expectGameOver(t, x, protocol.ResultWin, protocol.ReasonLine, "")
+	expectGameOver(t, o, protocol.ResultLose, protocol.ReasonLine, "")
+}
+
+// TestRequeuePlaysAgain checks two players can play a second game on the
+// same connections.
+//
+// Example:
+//
+//	game 1 ends; X requeues → waiting; O requeues → both get match_start (game 2)
+func TestRequeuePlaysAgain(t *testing.T) {
+	x, o := startGame(t, startServer(t, testConfig()).addr)
+	finishQuickGame(t, x, o)
+
+	x.send(protocol.NewRequeue())
+	x.expect(protocol.TypeWaiting)
+	o.send(protocol.NewRequeue())
+
+	ms1 := x.expect(protocol.TypeMatchStart)
+	ms2 := o.expect(protocol.TypeMatchStart)
+	if ms1.GameID != ms2.GameID || ms1.GameID < 2 {
+		t.Fatalf("second game IDs %d and %d, want the same ID >= 2", ms1.GameID, ms2.GameID)
+	}
+	x.expect(protocol.TypeState)
+	o.expect(protocol.TypeState)
+}
+
+// TestRequeueMeetsWaitingPlayer checks a requeued player is matched with
+// someone already waiting.
+//
+// Example:
+//
+//	cid waiting; ann and bob finish; ann requeues → ann vs cid
+func TestRequeueMeetsWaitingPlayer(t *testing.T) {
+	addr := startServer(t, testConfig()).addr
+	x, o := startGame(t, addr)
+
+	c := dial(t, addr)
+	c.hello("cid")
+	c.expect(protocol.TypeWaiting)
+
+	finishQuickGame(t, x, o)
+	x.send(protocol.NewRequeue())
+	if ms := x.expect(protocol.TypeMatchStart); ms.Opponent != "cid" {
+		t.Fatalf("opponent = %q, want cid", ms.Opponent)
+	}
+	c.expect(protocol.TypeMatchStart)
+}
+
+// TestPostGameMessages checks what happens to other messages after a game:
+// a move gets game_over, junk gets bad_message, quit closes.
+//
+// Example:
+//
+//	move after the game → error{game_over}; quit → closed
+func TestPostGameMessages(t *testing.T) {
+	x, o := startGame(t, startServer(t, testConfig()).addr)
+	finishQuickGame(t, x, o)
+
+	x.send(protocol.NewMove(5))
+	x.expectError(protocol.CodeGameOver)
+	x.send(protocol.NewHello("again"))
+	x.expectError(protocol.CodeBadMessage)
+	x.send(protocol.NewQuit())
+	x.expectClosed()
+}
+
+// TestPostGameTimeout checks a player who does nothing after a game is
+// closed once PostGameTimeout passes.
+//
+// Example:
+//
+//	PostGameTimeout 100ms, no requeue → connection closed
+func TestPostGameTimeout(t *testing.T) {
+	cfg := testConfig()
+	cfg.PostGameTimeout = 100 * time.Millisecond
+	x, o := startGame(t, startServer(t, cfg).addr)
+	finishQuickGame(t, x, o)
+	x.expectClosed()
+	o.expectClosed()
+}
