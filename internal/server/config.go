@@ -8,7 +8,9 @@ import (
 // Config holds every server setting. Tests pass short timeouts so they run
 // fast; the real server fills it from command-line flags.
 type Config struct {
-	Addr string // where to listen, e.g. ":7777"
+	Addr      string // where to listen for TCP clients, e.g. ":7777"
+	WSAddr    string // where to listen for WebSocket clients (GET /ws); "" turns it off
+	WSOrigins string // comma-separated browser origins allowed on /ws, e.g. "localhost:3000"
 
 	HandshakeTimeout time.Duration // time a new client has to send hello
 	TurnTimeout      time.Duration // time a player has to make a valid move
@@ -30,6 +32,8 @@ type Config struct {
 func DefaultConfig() Config {
 	return Config{
 		Addr:             ":7777",
+		WSAddr:           ":7778",
+		WSOrigins:        "localhost:3000,127.0.0.1:3000",
 		HandshakeTimeout: 10 * time.Second,
 		TurnTimeout:      30 * time.Second,
 		PostGameTimeout:  60 * time.Second,
@@ -51,7 +55,9 @@ func DefaultConfig() Config {
 //	cfg.RegisterFlags(flag.CommandLine)
 //	flag.Parse() // "-turn-timeout 5s" → cfg.TurnTimeout == 5s
 func (c *Config) RegisterFlags(fs *flag.FlagSet) {
-	fs.StringVar(&c.Addr, "addr", c.Addr, "listen address")
+	fs.StringVar(&c.Addr, "addr", c.Addr, "TCP listen address")
+	fs.StringVar(&c.WSAddr, "ws-addr", c.WSAddr, `WebSocket listen address for browsers ("" = off)`)
+	fs.StringVar(&c.WSOrigins, "ws-origins", c.WSOrigins, "comma-separated browser origins allowed on /ws (host:port, * allowed)")
 	fs.DurationVar(&c.HandshakeTimeout, "handshake-timeout", c.HandshakeTimeout, "time a new client has to send hello")
 	fs.DurationVar(&c.TurnTimeout, "turn-timeout", c.TurnTimeout, "time a player has to move")
 	fs.DurationVar(&c.PostGameTimeout, "post-game-timeout", c.PostGameTimeout, "time to send requeue or quit after a game")
@@ -64,7 +70,8 @@ func (c *Config) RegisterFlags(fs *flag.FlagSet) {
 
 // withDefaults fills every zero setting with its default, so callers only
 // set what they care about. A zero timeout would otherwise mean "expire
-// immediately". StatsInterval is left alone: 0 there means "off".
+// immediately". StatsInterval, WSAddr and WSOrigins are left alone: zero
+// or empty there means "off" / "none".
 //
 // Example:
 //

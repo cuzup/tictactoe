@@ -13,6 +13,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/cuzup/tiktactoe/internal/protocol"
 )
 
@@ -40,9 +42,10 @@ var (
 // Server accepts connections, runs the handshake for each one, and hands
 // players to the matchmaker, which starts a session for every pair.
 type Server struct {
-	cfg Config
-	log *slog.Logger
-	mm  *Matchmaker
+	cfg      Config
+	log      *slog.Logger
+	mm       *Matchmaker
+	upgrader websocket.Upgrader // turns /ws requests into WebSocket connections
 
 	nextID   atomic.Uint64 // player IDs: 1, 2, 3, ...
 	nextGame atomic.Uint64 // game IDs: 1, 2, 3, ...
@@ -71,11 +74,14 @@ func New(cfg Config, log *slog.Logger) *Server {
 		players: make(map[uint64]*Player),
 	}
 	s.mm = newMatchmaker(s.startSession)
+	s.upgrader = newUpgrader(s.cfg)
 	return s
 }
 
-// ListenAndServe opens a TCP listener on cfg.Addr and serves it until ctx
-// is cancelled.
+// ListenAndServe opens the TCP listener on cfg.Addr and, unless
+// cfg.WSAddr is empty, the WebSocket listener on cfg.WSAddr, then serves
+// both until ctx is cancelled. Both ports are opened before serving starts,
+// so a port already in use is reported straight away.
 //
 // Example:
 //
@@ -85,7 +91,15 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	return s.Serve(ctx, ln)
+	if s.cfg.WSAddr == "" {
+		return s.Serve(ctx, ln)
+	}
+	wsLn, err := net.Listen("tcp", s.cfg.WSAddr)
+	if err != nil {
+		ln.Close()
+		return err
+	}
+	return s.ServeWithWS(ctx, ln, wsLn)
 }
 
 // Serve starts the matchmaker, then accepts connections from ln until ctx
@@ -104,13 +118,41 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 //	go srv.Serve(ctx, ln)
 //	addr := ln.Addr().String()                // e.g. "127.0.0.1:43127"
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	return s.serve(ctx, ln, nil)
+}
+
+// ServeWithWS is Serve plus a WebSocket listener for browsers: wsLn
+// answers GET /ws. Players from either listener meet in the same
+// matchmaker and play each other.
+//
+// Example:
+//
+//	go srv.ServeWithWS(ctx, tcpLn, wsLn) // nc → tcpLn, browser → ws://.../ws
+func (s *Server) ServeWithWS(ctx context.Context, ln, wsLn net.Listener) error {
+	return s.serve(ctx, ln, wsLn)
+}
+
+// serve is the body of Serve and ServeWithWS. wsLn may be nil.
+//
+// Example:
+//
+//	s.serve(ctx, tcpLn, nil) // TCP only
+func (s *Server) serve(ctx context.Context, ln, wsLn net.Listener) error {
 	// Our own cancel, so everything also stops if Accept fails for real.
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
-	s.log.Info("listening", "addr", ln.Addr().String())
+	s.log.Info("listening", "addr", ln.Addr().String(), "transport", "tcp")
 	go s.mm.Run(ctx)
+
+	wsDone := make(chan struct{})
+	go func() {
+		defer close(wsDone)
+		if wsLn != nil {
+			s.serveWS(ctx, wsLn)
+		}
+	}()
 
 	statsDone := make(chan struct{})
 	go func() {
@@ -143,18 +185,13 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		}
 		backoff = 0
 
-		if s.connected.Load() >= int64(s.cfg.MaxConns) {
-			s.conns.Add(1)
-			go s.rejectFull(conn)
-			continue
-		}
-		s.connected.Add(1)
 		s.conns.Add(1)
-		go s.handle(ctx, conn)
+		go s.serveConn(ctx, conn)
 	}
 
 	s.log.Info("shutting down")
 	cancel()
+	<-wsDone // no WebSocket handler can add a connection after this
 	if werr := s.waitAll(); werr != nil && err == nil {
 		err = werr
 	}
@@ -207,17 +244,35 @@ func (s *Server) forceClose() int {
 	return len(s.players)
 }
 
+// serveConn admits one new connection, from either transport: over
+// MaxConns it's turned away with server_full, otherwise it's handled. The
+// caller has already done s.conns.Add(1); serveConn does the Done.
+//
+// Example:
+//
+//	s.conns.Add(1)
+//	go s.serveConn(ctx, conn) // TCP accept loop
+func (s *Server) serveConn(ctx context.Context, conn net.Conn) {
+	defer s.conns.Done()
+	// Add first, then check: two connections arriving at once can't both
+	// squeeze into the last free slot.
+	if s.connected.Add(1) > int64(s.cfg.MaxConns) {
+		s.connected.Add(-1)
+		s.rejectFull(conn)
+		return
+	}
+	s.handle(ctx, conn)
+}
+
 // handle runs one connection: wrap it in a Player, do the handshake, then
 // hand the player to the matchmaker. From then on the matchmaker (and
-// later a session) owns it, and handle's goroutine ends.
+// later a session) owns it, and handle returns.
 //
 // Example:
 //
 //	client: {"type":"hello","name":"ann","version":1}
 //	server: {"type":"welcome","player_id":1}
 func (s *Server) handle(ctx context.Context, conn net.Conn) {
-	defer s.conns.Done()
-
 	p := newPlayer(s.nextID.Add(1), conn, s.cfg, s.log)
 	s.conns.Add(1)
 	s.mu.Lock()
@@ -290,13 +345,13 @@ func nextBackoff(d time.Duration) time.Duration {
 }
 
 // rejectFull tells a client the server is at MaxConns and hangs up. It
-// runs in its own goroutine so a slow client can't hold up Accept.
+// runs on the connection's own goroutine, so a slow client can't hold up
+// Accept.
 //
 // Example:
 //
 //	MaxConns 2, third client connects → {"type":"error","code":"server_full",...}, EOF
 func (s *Server) rejectFull(conn net.Conn) {
-	defer s.conns.Done()
 	defer conn.Close()
 	s.log.Warn("server full, rejecting", "remote", conn.RemoteAddr().String(), "max_conns", s.cfg.MaxConns)
 	_ = conn.SetWriteDeadline(time.Now().Add(s.cfg.WriteTimeout))

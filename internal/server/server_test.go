@@ -182,6 +182,8 @@ func TestWithDefaults(t *testing.T) {
 	want := DefaultConfig()
 	want.TurnTimeout = time.Second
 	want.StatsInterval = 0 // 0 means "off", so it's not replaced
+	want.WSAddr = ""       // likewise "" means no WebSocket listener
+	want.WSOrigins = ""
 	if got != want {
 		t.Fatalf("withDefaults = %+v\nwant %+v", got, want)
 	}

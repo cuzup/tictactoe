@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
+
 	"github.com/cuzup/tiktactoe/internal/protocol"
 )
 
@@ -46,10 +48,12 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
-// testServer is a real Server running on a free local port.
+// testServer is a real Server running on free local ports: TCP on addr
+// and WebSocket on wsURL.
 type testServer struct {
 	*Server
-	addr   string
+	addr   string // TCP, e.g. "127.0.0.1:43127"
+	wsURL  string // WebSocket, e.g. "ws://127.0.0.1:43128/ws"
 	cancel context.CancelFunc
 	served chan error // receives Serve's result when it returns
 }
@@ -79,14 +83,19 @@ func startServerLog(t *testing.T, cfg Config, log *slog.Logger) *testServer {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wsLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	ts := &testServer{
 		Server: New(cfg, log),
 		addr:   ln.Addr().String(),
+		wsURL:  "ws://" + wsLn.Addr().String() + "/ws",
 		cancel: cancel,
 		served: make(chan error, 1),
 	}
-	go func() { ts.served <- ts.Serve(ctx, ln) }()
+	go func() { ts.served <- ts.ServeWithWS(ctx, ln, wsLn) }()
 
 	t.Cleanup(func() {
 		if err := ts.stop(); err != nil {
@@ -139,6 +148,23 @@ func dial(t *testing.T, addr string) *testClient {
 		t.Fatal(err)
 	}
 	return wrapClient(t, conn)
+}
+
+// dialWS connects a testClient over WebSocket, like a browser would. It
+// reuses the server's wsConn adapter on the client side, so the test
+// client code is the same as for TCP.
+//
+// Example:
+//
+//	c := dialWS(t, ts.wsURL)
+//	c.hello("ann") // over WebSocket this time
+func dialWS(t *testing.T, url string) *testClient {
+	t.Helper()
+	ws, _, err := websocket.DefaultDialer.Dial(url, nil)
+	if err != nil {
+		t.Fatalf("dial %s: %v", url, err)
+	}
+	return wrapClient(t, newWSConn(ws))
 }
 
 // pipePlayer creates a started Player with the given ID on one end of an
