@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/cuzup/tiktactoe/internal/game"
 	"github.com/cuzup/tiktactoe/internal/protocol"
@@ -23,6 +24,7 @@ type session struct {
 	id      uint64
 	players [2]*Player // [0] plays X, [1] plays O
 	g       game.Game
+	timer   *time.Timer // fires if the current player takes too long
 	over    bool
 }
 
@@ -66,6 +68,9 @@ func (ss *session) run(ctx context.Context) {
 	o.Send(protocol.NewMatchStart(ss.id, "O", x.Name))
 	ss.broadcastState(nil)
 
+	ss.timer = time.NewTimer(ss.srv.cfg.TurnTimeout)
+	defer ss.timer.Stop()
+
 	for !ss.over {
 		cur, oth := ss.player(ss.g.Turn), ss.player(ss.g.Turn.Other())
 		select {
@@ -79,6 +84,8 @@ func (ss *session) run(ctx context.Context) {
 			ss.forfeit(cur)
 		case <-oth.Done():
 			ss.forfeit(oth)
+		case <-ss.timer.C:
+			ss.finish(ss.g.Turn.Other(), protocol.ReasonTimeout)
 		case <-ctx.Done():
 			ss.over = true
 		}
@@ -89,7 +96,8 @@ func (ss *session) run(ctx context.Context) {
 }
 
 // fromCurrent handles a message from the player whose turn it is. A bad
-// move gets an error and the same player keeps the turn.
+// move gets an error and the same player keeps the turn. Only a valid move
+// restarts the turn timer, so sending junk can't stall the game forever.
 //
 // Example:
 //
@@ -115,6 +123,10 @@ func (ss *session) fromCurrent(cur *Player, m protocol.Msg) {
 		cur.Send(protocol.NewError(moveErrorCode(err), fmt.Sprintf("cell %d: %v", cell, err)))
 		return
 	}
+
+	// Since Go 1.23, Reset on a running or fired timer is safe: no old
+	// tick can be left in timer.C, so no Stop-and-drain dance is needed.
+	ss.timer.Reset(ss.srv.cfg.TurnTimeout)
 
 	switch ss.g.Status {
 	case game.XWon:

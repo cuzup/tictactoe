@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/cuzup/tiktactoe/internal/game"
 	"github.com/cuzup/tiktactoe/internal/protocol"
@@ -246,4 +247,48 @@ func TestSessionBothLeave(t *testing.T) {
 	x.close()
 	o.close()
 	waitFor(t, func() bool { return ts.gamesActive.Load() == 0 })
+}
+
+// TestSessionTurnTimeout checks that a player who doesn't move in time
+// loses, even if they keep sending invalid moves.
+//
+// Example:
+//
+//	TurnTimeout 100ms, X only sends cell 9 → X lose/timeout, O win/timeout
+func TestSessionTurnTimeout(t *testing.T) {
+	cfg := testConfig()
+	cfg.TurnTimeout = 100 * time.Millisecond
+	x, o := startGame(t, startServer(t, cfg).addr)
+
+	start := time.Now()
+	for range 3 { // invalid moves don't buy more time
+		x.send(protocol.NewMove(9))
+		x.expectError(protocol.CodeBadCell)
+		time.Sleep(20 * time.Millisecond)
+	}
+	expectGameOver(t, x, protocol.ResultLose, protocol.ReasonTimeout, ".........")
+	expectGameOver(t, o, protocol.ResultWin, protocol.ReasonTimeout, ".........")
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("timeout took %v, want about 100ms", took)
+	}
+}
+
+// TestSessionTimerResetsOnValidMove checks each valid move gives the next
+// player a fresh TurnTimeout, so a slow but steady game isn't cut off.
+//
+// Example:
+//
+//	TurnTimeout 300ms, each move after 150ms, 3 moves (450ms total) → no timeout
+func TestSessionTimerResetsOnValidMove(t *testing.T) {
+	cfg := testConfig()
+	cfg.TurnTimeout = 300 * time.Millisecond
+	x, o := startGame(t, startServer(t, cfg).addr)
+
+	movers := []*testClient{x, o, x}
+	for i, cell := range []int{0, 4, 8} {
+		time.Sleep(150 * time.Millisecond)
+		movers[i].send(protocol.NewMove(cell))
+		x.expect(protocol.TypeState)
+		o.expect(protocol.TypeState)
+	}
 }
