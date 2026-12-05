@@ -5,7 +5,7 @@ ADDR    ?= :7777
 CLIENT_ADDR ?= localhost:7777
 GAMES       ?= 3
 
-.PHONY: all build test vet fmt run-server clean demo-1 demo-2 demo-10 demo-100
+.PHONY: all build test vet fmt run-server clean demo-1 demo-2 demo-10 demo-100 web-install web-dev web-check web-build
 
 all: vet test build
 
@@ -30,5 +30,18 @@ run-server:
 demo-1 demo-2 demo-10 demo-100: build
 	$(BIN)/client -addr $(CLIENT_ADDR) -n $(subst demo-,,$@) -games $(GAMES) -random $(if $(filter demo-1 demo-2,$@),-delay 300ms,-quiet)
 
+# The Next.js web app in web/ (needs Node.js and pnpm).
+web-install:
+	cd web && pnpm install
+
+web-dev:
+	cd web && pnpm dev
+
+web-check:
+	cd web && pnpm check
+
+web-build:
+	cd web && pnpm build
+
 clean:
-	rm -rf $(BIN)
+	rm -rf $(BIN) web/.next
