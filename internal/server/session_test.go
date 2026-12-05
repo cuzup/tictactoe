@@ -184,3 +184,66 @@ func TestMoveErrorCode(t *testing.T) {
 		}
 	}
 }
+
+// TestSessionOpponentDisconnects kills one client mid-game; the other wins
+// by opponent_left.
+//
+// Example:
+//
+//	X:4, then O's connection drops → X gets game_over{win, opponent_left}
+func TestSessionOpponentDisconnects(t *testing.T) {
+	x, o := startGame(t, startServer(t, testConfig()).addr)
+	play(t, x, o, 4, 0) // the last move (O:0) isn't checked by play
+	x.expect(protocol.TypeState)
+	o.expect(protocol.TypeState)
+
+	o.close()
+	expectGameOver(t, x, protocol.ResultWin, protocol.ReasonOpponentLeft, "O...X....")
+}
+
+// TestSessionQuit checks that quit forfeits the game, whether or not it's
+// the quitter's turn, and that the quitter's connection is closed.
+//
+// Example:
+//
+//	X quits on X's turn → O wins by opponent_left
+//	O quits on X's turn → X wins by opponent_left
+func TestSessionQuit(t *testing.T) {
+	tests := []struct {
+		name       string
+		xQuits     bool
+		wantWinner string
+	}{
+		{"current player quits", true, "O"},
+		{"waiting player quits", false, "X"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			x, o := startGame(t, startServer(t, testConfig()).addr)
+			quitter, stayer := o, x
+			if tt.xQuits {
+				quitter, stayer = x, o
+			}
+			quitter.send(protocol.NewQuit())
+			quitter.expectClosed()
+			expectGameOver(t, stayer, protocol.ResultWin, protocol.ReasonOpponentLeft, ".........")
+		})
+	}
+}
+
+// TestSessionBothLeave closes both clients at the same moment and checks
+// the session still ends (no goroutine stuck waiting forever).
+//
+// Example:
+//
+//	x.close(); o.close() → games_active drops back to 0
+func TestSessionBothLeave(t *testing.T) {
+	ts := startServer(t, testConfig())
+	x, o := startGame(t, ts.addr)
+	if ts.gamesActive.Load() != 1 {
+		t.Fatalf("games active = %d, want 1", ts.gamesActive.Load())
+	}
+	x.close()
+	o.close()
+	waitFor(t, func() bool { return ts.gamesActive.Load() == 0 })
+}

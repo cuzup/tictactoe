@@ -9,8 +9,11 @@ import (
 	"github.com/cuzup/tiktactoe/internal/protocol"
 )
 
-// errSessionOver is the close reason for players whose game has ended.
-var errSessionOver = errors.New("session over")
+// Close reasons used by sessions.
+var (
+	errSessionOver = errors.New("session over")
+	errQuit        = errors.New("client quit")
+)
 
 // session is one game between two players. Its goroutine is the only one
 // that touches the game.Game, so the board needs no lock: moves arrive as
@@ -72,6 +75,10 @@ func (ss *session) run(ctx context.Context) {
 			// Read the other player too, so a move out of turn gets an
 			// answer right away instead of sitting in the buffer.
 			ss.fromOther(oth, m)
+		case <-cur.Done():
+			ss.forfeit(cur)
+		case <-oth.Done():
+			ss.forfeit(oth)
 		case <-ctx.Done():
 			ss.over = true
 		}
@@ -90,6 +97,11 @@ func (ss *session) run(ctx context.Context) {
 //	X sends move{cell:4} again later → X gets error{cell_taken}, still X's turn
 //	X sends move{}       → X gets error{bad_message}
 func (ss *session) fromCurrent(cur *Player, m protocol.Msg) {
+	if m.Type == protocol.TypeQuit {
+		cur.Close(errQuit)
+		ss.forfeit(cur)
+		return
+	}
 	if m.Type != protocol.TypeMove {
 		cur.Send(unexpected(m))
 		return
@@ -122,7 +134,13 @@ func (ss *session) fromCurrent(cur *Player, m protocol.Msg) {
 // Example:
 //
 //	O sends move{cell:0} on X's turn → O gets error{not_your_turn}
+//	O sends quit on X's turn         → O loses, X wins by opponent_left
 func (ss *session) fromOther(oth *Player, m protocol.Msg) {
+	if m.Type == protocol.TypeQuit {
+		oth.Close(errQuit)
+		ss.forfeit(oth)
+		return
+	}
 	if m.Type == protocol.TypeMove {
 		oth.Send(protocol.NewError(protocol.CodeNotYourTurn, "wait for your opponent to move"))
 		return
@@ -160,6 +178,22 @@ func moveErrorCode(err error) protocol.Code {
 	default:
 		return protocol.CodeBadMessage
 	}
+}
+
+// forfeit ends the game because leaver disconnected or quit: the other
+// player wins. Sending to the leaver just fails quietly, since it's closed.
+// If both leave at once, the first one noticed decides; nobody is left to
+// tell, and the session still ends.
+//
+// Example:
+//
+//	O's connection drops → X gets game_over{result:"win", reason:"opponent_left"}
+func (ss *session) forfeit(leaver *Player) {
+	winner := game.X
+	if leaver == ss.player(game.X) {
+		winner = game.O
+	}
+	ss.finish(winner, protocol.ReasonOpponentLeft)
 }
 
 // broadcastState sends the board and whose turn it is to both players.

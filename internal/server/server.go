@@ -31,8 +31,12 @@ type Server struct {
 	log *slog.Logger
 	mm  *Matchmaker
 
-	nextID   atomic.Uint64  // player IDs: 1, 2, 3, ...
-	nextGame atomic.Uint64  // game IDs: 1, 2, 3, ...
+	nextID   atomic.Uint64 // player IDs: 1, 2, 3, ...
+	nextGame atomic.Uint64 // game IDs: 1, 2, 3, ...
+
+	gamesActive atomic.Int64 // games being played right now
+	gamesTotal  atomic.Int64 // games started since the server began
+
 	conns    sync.WaitGroup // connection goroutines still running
 	sessions sync.WaitGroup // session goroutines still running
 }
@@ -142,8 +146,11 @@ func (s *Server) startSession(ctx context.Context, a, b *Player) {
 		a, b = b, a
 	}
 	s.sessions.Add(1)
+	s.gamesActive.Add(1)
+	s.gamesTotal.Add(1)
 	go func() {
 		defer s.sessions.Done()
+		defer s.gamesActive.Add(-1)
 		s.runSession(ctx, a, b)
 	}()
 }
