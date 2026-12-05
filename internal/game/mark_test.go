@@ -1,6 +1,9 @@
 package game
 
-import "testing"
+import (
+	"errors"
+	"testing"
+)
 
 // TestEmptyIsZeroValue checks that a Mark with no value set is Empty, so a
 // brand-new Board starts with nine empty cells.
@@ -76,7 +79,7 @@ func TestParseMarkRoundTrip(t *testing.T) {
 }
 
 // TestParseMarkInvalid checks that text which isn't exactly "X", "O" or "."
-// is rejected.
+// is rejected with ErrInvalidMark.
 //
 // Example:
 //
@@ -84,8 +87,8 @@ func TestParseMarkRoundTrip(t *testing.T) {
 //	ParseMark("XO") // error (too long)
 func TestParseMarkInvalid(t *testing.T) {
 	for _, s := range []string{"", "x", "o", "XO", " ", "-"} {
-		if _, err := ParseMark(s); err == nil {
-			t.Errorf("ParseMark(%q) = nil error, want error", s)
+		if _, err := ParseMark(s); !errors.Is(err, ErrInvalidMark) {
+			t.Errorf("ParseMark(%q) error = %v, want ErrInvalidMark", s, err)
 		}
 	}
 }

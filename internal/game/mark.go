@@ -1,6 +1,18 @@
 package game
 
-import "fmt"
+import (
+	"errors"
+	"fmt"
+)
+
+// ErrInvalidMark is returned (wrapped) when text isn't "X", "O" or ".".
+// Callers check for it with errors.Is.
+//
+// Example:
+//
+//	_, err := ParseMark("x")
+//	errors.Is(err, ErrInvalidMark) // true
+var ErrInvalidMark = errors.New("game: invalid mark")
 
 // Mark is the content of a board cell, or the identity of a player.
 type Mark uint8
@@ -72,6 +84,6 @@ func ParseMark(s string) (Mark, error) {
 	case ".":
 		return Empty, nil
 	default:
-		return Empty, fmt.Errorf("game: invalid mark %q", s)
+		return Empty, fmt.Errorf("%w %q", ErrInvalidMark, s)
 	}
 }

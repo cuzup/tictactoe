@@ -1,6 +1,7 @@
 package game
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
@@ -16,16 +17,9 @@ import (
 //	             "...")  // X wins the top row
 func mustBoard(t *testing.T, s string) Board {
 	t.Helper()
-	if len(s) != 9 {
-		t.Fatalf("mustBoard: %q has %d chars, want 9", s, len(s))
-	}
-	var b Board
-	for i := range s {
-		m, err := ParseMark(s[i : i+1])
-		if err != nil {
-			t.Fatalf("mustBoard: %v", err)
-		}
-		b[i] = m
+	b, err := ParseBoard(s)
+	if err != nil {
+		t.Fatalf("mustBoard: %v", err)
 	}
 	return b
 }
@@ -143,5 +137,83 @@ func TestBoardIsCopied(t *testing.T) {
 	c[0] = X
 	if b[0] != Empty {
 		t.Fatalf("original changed through copy: b[0] = %v", b[0])
+	}
+}
+
+// TestBoardString checks the 9-character wire form of a few boards.
+//
+// Example:
+//
+//	X at 0 and 4, O at 2 → "X.O.X...."
+func TestBoardString(t *testing.T) {
+	var empty Board
+	if got := empty.String(); got != "........." {
+		t.Errorf("empty.String() = %q, want %q", got, ".........")
+	}
+
+	var b Board
+	b[0], b[2], b[4] = X, O, X
+	if got := b.String(); got != "X.O.X...." {
+		t.Errorf("String() = %q, want %q", got, "X.O.X....")
+	}
+
+	if got := fmt.Sprint(b); got != "X.O.X...." {
+		t.Errorf("fmt.Sprint(b) = %q, want %q (Stringer not used?)", got, "X.O.X....")
+	}
+}
+
+// TestParseBoardRoundTrip checks that text → Board → text gives back the
+// same text.
+//
+// Example:
+//
+//	"XOXXOOOXX" → Board → "XOXXOOOXX"
+func TestParseBoardRoundTrip(t *testing.T) {
+	for _, s := range []string{".........", "X.O.X....", "XOXXOOOXX", "OOOOOOOOO"} {
+		b, err := ParseBoard(s)
+		if err != nil {
+			t.Fatalf("ParseBoard(%q) error: %v", s, err)
+		}
+		if got := b.String(); got != s {
+			t.Errorf("ParseBoard(%q).String() = %q", s, got)
+		}
+	}
+}
+
+// TestParseBoardInvalid checks that wrong lengths and wrong characters are
+// rejected with ErrBadBoard, and that a bad character also reports
+// ErrInvalidMark underneath.
+//
+// Example:
+//
+//	"X.O"       → ErrBadBoard (too short)
+//	"X.O.x...." → ErrBadBoard + ErrInvalidMark (lowercase x)
+func TestParseBoardInvalid(t *testing.T) {
+	tests := []struct {
+		name    string
+		in      string
+		badMark bool // the error should also wrap ErrInvalidMark
+	}{
+		{"empty string", "", false},
+		{"too short", "X.O", false},
+		{"too long", "..........", false},
+		{"non-ASCII counts as 2 bytes", "é.......", true},
+		{"lowercase", "X.O.x....", true},
+		{"space", "X.O. ....", true},
+		{"digit", "012345678", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b, err := ParseBoard(tt.in)
+			if !errors.Is(err, ErrBadBoard) {
+				t.Fatalf("ParseBoard(%q) error = %v, want ErrBadBoard", tt.in, err)
+			}
+			if got := errors.Is(err, ErrInvalidMark); got != tt.badMark {
+				t.Errorf("errors.Is(err, ErrInvalidMark) = %v, want %v (err: %v)", got, tt.badMark, err)
+			}
+			if b != (Board{}) {
+				t.Errorf("ParseBoard(%q) returned non-empty board %v on error", tt.in, b)
+			}
+		})
 	}
 }

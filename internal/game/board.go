@@ -1,5 +1,20 @@
 package game
 
+import (
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// ErrBadBoard is returned (wrapped) when a board string can't be parsed.
+// Callers check for it with errors.Is.
+//
+// Example:
+//
+//	_, err := ParseBoard("XO")
+//	errors.Is(err, ErrBadBoard) // true
+var ErrBadBoard = errors.New("game: bad board")
+
 // Board is the 3×3 grid stored as 9 cells, numbered left to right, top to
 // bottom:
 //
@@ -76,4 +91,47 @@ func (b Board) Free() []int {
 		}
 	}
 	return free
+}
+
+// String turns the board into its 9-character wire form, cells 0..8 in
+// order, using "X", "O" and "." for empty. It also makes fmt print boards
+// nicely.
+//
+// Example:
+//
+//	X . O
+//	. X .   → "X.O.X...."
+//	. . .
+func (b Board) String() string {
+	var sb strings.Builder
+	sb.Grow(len(b))
+	for _, m := range b {
+		sb.WriteString(m.String())
+	}
+	return sb.String()
+}
+
+// ParseBoard is the reverse of String: it reads 9 characters ("X", "O" or
+// ".") into a Board. Anything else returns an error wrapping ErrBadBoard.
+// The length is counted in bytes, so a non-ASCII character like "é" (2
+// bytes) also makes the length wrong.
+//
+// Example:
+//
+//	ParseBoard("X.O.X....") // board with X at 0 and 4, O at 2
+//	ParseBoard("X.O")       // error: game: bad board: length 3, want 9
+//	ParseBoard("X.O.Z....") // error: game: bad board: cell 4: game: invalid mark "Z"
+func ParseBoard(s string) (Board, error) {
+	var b Board
+	if len(s) != len(b) {
+		return Board{}, fmt.Errorf("%w: length %d, want %d", ErrBadBoard, len(s), len(b))
+	}
+	for i := range len(b) {
+		m, err := ParseMark(s[i : i+1])
+		if err != nil {
+			return Board{}, fmt.Errorf("%w: cell %d: %w", ErrBadBoard, i, err)
+		}
+		b[i] = m
+	}
+	return b, nil
 }
